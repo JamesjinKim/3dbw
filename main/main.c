@@ -95,7 +95,9 @@ static bool led_hw_init(void)
 #define LED_G CONFIG_STATUS_LED_GREEN_GPIO
 #define LED_B CONFIG_STATUS_LED_BLUE_GPIO
 #define LED_PWM_RES   LEDC_TIMER_10_BIT
-#define LED_PWM_MAX   1023
+// 100% duty 는 2^10 = 1024 다. 1023 으로 두면 active-low 에서 "꺼짐"이 매 주기 1틱씩
+// LOW 가 되어 세 색이 모두 희미하게 빛난다 (암실 현장에서 발견, 2026-10-06).
+#define LED_PWM_MAX   (1u << 10)
 static const ledc_channel_t s_led_ch[3] = { LEDC_CHANNEL_0, LEDC_CHANNEL_1, LEDC_CHANNEL_2 };
 
 /** 0~255 밝기 → LEDC duty (극성 반영) */
@@ -139,6 +141,16 @@ static bool led_hw_init(void)
     ESP_LOGI(TAG, "상태 LED: 3핀 RGB(PWM)  R=GPIO%d G=GPIO%d B=GPIO%d (%s 에서 켜짐)",
              LED_R, LED_G, LED_B, CONFIG_STATUS_LED_ACTIVE_LOW ? "LOW" : "HIGH");
     return true;
+}
+/** LED 를 쓰지 않을 때 — PWM 없이 핀을 꺼지는 레벨로 고정한다 (빛이 새지 않게). */
+static void led_hw_off(void)
+{
+    const int pins[3] = { LED_R, LED_G, LED_B };
+    for (int i = 0; i < 3; i++) {
+        gpio_reset_pin(pins[i]);
+        gpio_set_direction(pins[i], GPIO_MODE_OUTPUT);
+        gpio_set_level(pins[i], CONFIG_STATUS_LED_ACTIVE_LOW ? 1 : 0);
+    }
 }
 #endif
 
@@ -243,13 +255,17 @@ static void led_status_task(void *pv)
  */
 static void led_init(bool enabled)
 {
-    if (!led_hw_init()) {
-        ESP_LOGW(TAG, "상태 LED 초기화 실패 — LED 없이 계속 진행");
+    if (!enabled) {
+#if CONFIG_STATUS_LED_WS2812
+        if (led_hw_init()) led_rgb(0, 0, 0);
+#else
+        led_hw_off();
+#endif
+        ESP_LOGI(TAG, "상태 LED: 꺼짐 (설정 'LED 사용' 해제 — 소등 유지)");
         return;
     }
-    led_rgb(0, 0, 0);
-    if (!enabled) {
-        ESP_LOGI(TAG, "상태 LED: 꺼짐 (설정 'LED 사용' 해제 — 소등 유지)");
+    if (!led_hw_init()) {
+        ESP_LOGW(TAG, "상태 LED 초기화 실패 — LED 없이 계속 진행");
         return;
     }
     ESP_LOGI(TAG, "LED 자가진단: 빨강 → 초록 → 파랑 → 꺼짐 (각 0.5초)");
