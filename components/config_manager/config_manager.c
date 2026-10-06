@@ -215,7 +215,7 @@ esp_err_t config_manager_load_stream(config_stream_t *cfg)
     }
     /* 나머지 값은 없으면 기본값 적용 */
     if (nvs_get_u16(h, NVS_KEY_SRV_PORT, &cfg->server_port) != ESP_OK) {
-        cfg->server_port = 9000;
+        cfg->server_port = 9001;  // 센서 1 = 9001 (설정툴·수집기 기본값과 같게)
     }
     if (nvs_get_u8(h, NVS_KEY_RATE, &cfg->rate_step) != ESP_OK) {
         cfg->rate_step = 0;  // 기본 1kHz

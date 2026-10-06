@@ -77,7 +77,7 @@ esp_err_t config_manager_load_wifi(config_wifi_cred_t *cred);
  */
 typedef struct {
     char     server_ip[CONFIG_MGR_IP_MAX_LEN + 1]; /**< 라즈베리파이 IP */
-    uint16_t server_port;                          /**< 수신 포트 (예: 9000) */
+    uint16_t server_port;                          /**< 수신 포트 (기본 9001 — 센서 N = 900N) */
     uint8_t  rate_step;                            /**< 샘플레이트 단계 0~4 */
     uint8_t  transport;                            /**< 0=UDP, 1=TCP, 2=USB시리얼 */
     uint8_t  read_mode;                            /**< 0=폴링(자동), 1=인터럽트 */
