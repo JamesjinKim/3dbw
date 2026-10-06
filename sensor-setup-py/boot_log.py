@@ -45,6 +45,10 @@ STREAM_CFG_RE = re.compile(
     r"스트리밍 설정 로드 \(서버 ([0-9.]+):(\d+), rate=(\d+), transport=(\d+), fs=±(\d+)g\)")
 WIFI_CFG_RE = re.compile(r"WiFi 설정 로드 완료 \(SSID: (.*?)\)")
 
+# 상태 LED (main.c led_init). LED 옵션이 없는 예전 펌웨어는 항상 자가진단을 한다.
+LED_OFF = "상태 LED: 꺼짐"
+LED_ON = "LED 자가진단"
+
 # 디바이스 IP 는 이 줄들에만 앵커링한다.
 # 로그에는 사용자가 입력한 **서버 IP** 도 함께 찍히므로(sensor_streamer.c:506
 # "스트리밍 시작 → <srv_ip>:<port>"), 일반 정규식으로 긁으면 서버 IP 를
@@ -81,6 +85,7 @@ class BootStatus:
         self.streaming = False
         self.stream_fail_reason = None
         self.sensor_missing = False
+        self.led_on = None             # True | False | None(확인 불가)
         self.app_name = None
         self.app_version = None
         self.mismatches = []           # [(field, expected, actual)]
@@ -114,6 +119,8 @@ class BootStatus:
                             s["transport"], s["fs"]))
         if self.nvs_ssid:
             lines.append("펌웨어가 읽은 SSID: %s" % self.nvs_ssid)
+        if self.led_on is not None:
+            lines.append("상태 LED: %s" % ("켜짐" if self.led_on else "꺼짐"))
         if self.mismatches:
             lines.append("불일치:")
             for f, exp, act in self.mismatches:
@@ -167,6 +174,10 @@ def parse_boot_log(text, expected=None):
 
         if any(k in line for k in SENSOR_FAIL):
             st.sensor_missing = True
+        if LED_OFF in line:
+            st.led_on = False
+        elif LED_ON in line:
+            st.led_on = True
 
     # ---- 스트리밍: 실패를 먼저 본다 (부분문자열 함정 회피) ----
     for k in STREAM_FAIL:
@@ -217,6 +228,13 @@ def parse_boot_log(text, expected=None):
                 continue
             if exp != act:
                 st.mismatches.append((name, exp, act))
+    # LED 를 껐는데 켜져 있으면 예전 펌웨어다 — 설정 재주입이 아니라 ① 펌웨어 굽기가 필요하다
+    if expected and "led_on" in expected and st.led_on is not None:
+        exp_led = bool(expected["led_on"])
+        if exp_led != st.led_on:
+            st.mismatches.append(("상태 LED (다르면 ① 펌웨어 굽기)",
+                                  "켜짐" if exp_led else "꺼짐",
+                                  "켜짐" if st.led_on else "꺼짐"))
     if expected and st.nvs_ssid and expected.get("ssid"):
         if st.nvs_ssid != expected["ssid"]:
             st.mismatches.append(("SSID", expected["ssid"], st.nvs_ssid))
@@ -447,6 +465,21 @@ def selftest():
         print("❌ 불일치 필드 검출 실패: %r" % st.mismatches); ok = False
     else:
         print("✅ 불일치 3개 필드를 정확히 검출")
+
+    # 상태 LED: 꺼짐으로 넣었는데 예전 펌웨어(항상 자가진단)면 불일치로 잡아야 한다
+    led_log = log + "I (420) MAIN: LED 자가진단: 빨강 → 초록 → 파랑 → 꺼짐 (각 0.5초)\n"
+    exp = dict(srv_ip="192.168.0.77", srv_port=9000, rate=0, transport=0,
+               full_scale_g=4, led_on=0)
+    st = parse_boot_log(led_log, exp)
+    if st.led_on is not True or not any("상태 LED" in m[0] for m in st.mismatches):
+        print("❌ 예전 펌웨어의 LED 켜짐을 놓침: %r" % st.mismatches); ok = False
+    else:
+        print("✅ LED 꺼짐 입력 + 예전 펌웨어(켜짐) → 불일치")
+    st = parse_boot_log(log + "I (2456) MAIN: 상태 LED: 꺼짐 (설정 'LED 사용' 해제 — 소등 유지)\n", exp)
+    if st.led_on is not False or st.mismatches:
+        print("❌ LED 꺼짐 일치를 불일치로 판정: %r" % st.mismatches); ok = False
+    else:
+        print("✅ LED 꺼짐 일치")
 
     print("\n%s" % ("전체 통과" if ok else "실패 있음"))
     return 0 if ok else 1

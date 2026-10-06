@@ -17,7 +17,7 @@ SHT 진동센서 설정 (tkinter GUI) — 공식 명칭. 예전 이름: IIS3DWB 
   - NVS namespace = "devcfg"
   - NVS 파티션 offset = 0x9000, size = 0x6000
   - 키: wifi_ssid, wifi_pass, srv_ip, srv_port(u16), stream_rate(u8),
-        transport(u8), read_mode(u8), full_scale_g(u8)
+        transport(u8), read_mode(u8), full_scale_g(u8), led_on(u8)
 """
 
 import json
@@ -140,6 +140,7 @@ def build_nvs_bin(cfg, out_bin):
         int(cfg["rate"]), int(cfg["transport"]), int(cfg["read_mode"]),
         NVS_SIZE,
         full_scale_g=int(cfg["full_scale_g"]),
+        led_on=int(cfg.get("led_on", 0)),
     )
     with open(out_bin, "wb") as f:
         f.write(data)
@@ -179,7 +180,8 @@ def save_prefs(cfg, remember_password):
     꺼져 있으면 이번 저장에서 그 값을 **지운다** (마이그레이션).
     파일 권한은 0600 으로 좁힌다 — 같은 PC 의 다른 계정이 읽지 못하게.
     """
-    out = {k: v for k, v in cfg.items() if k != "pw"}
+    # LED 는 기억하지 않는다 — 한 대를 켰다고 다음 센서까지 켜지면 암실 현장에서 빛이 샌다.
+    out = {k: v for k, v in cfg.items() if k not in ("pw", "led_on")}
     out["schema"] = PREFS_SCHEMA
     out["remember_password"] = bool(remember_password)
     if remember_password:
@@ -380,6 +382,12 @@ class SetupApp(tk.Tk):
                                  prefs.get("read_mode", 1))
         self.fs_cb = self._combo(meas, 2, "측정 범위 (풀스케일)", FULLSCALE_OPTIONS,
                                  prefs.get("full_scale_g", 4))
+        # 상태 LED — 기본은 꺼짐. 암실 현장에서는 빛이 나오면 안 되므로 필요할 때만 켠다.
+        ttk.Label(meas, text="상태 LED").grid(row=3, column=0, sticky="w", padx=10, pady=3)
+        self.led_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(meas, text="LED 사용 (체크하지 않으면 꺼짐)",
+                        variable=self.led_on).grid(row=3, column=1, sticky="w",
+                                                   padx=10, pady=3)
 
         # ===== 실행 =====
         ttk.Separator(body, orient="horizontal").grid(
@@ -859,7 +867,8 @@ class SetupApp(tk.Tk):
         return {"ssid": ssid, "pw": pw, "srv_ip": srv_ip,
                 "srv_port": int(srv_port_s), "rate": rate,
                 "read_mode": read_mode, "transport": transport,
-                "full_scale_g": full_scale_g}
+                "full_scale_g": full_scale_g,
+                "led_on": 1 if self.led_on.get() else 0}
 
     def _apply_prefill(self, prefill):
         """디바이스에서 읽은 값을 입력란에 채운다. **메인 스레드 전용.**
@@ -891,6 +900,8 @@ class SetupApp(tk.Tk):
         if "full_scale_g" in prefill:
             self.fs_cb.current(self._index_by_value(FULLSCALE_OPTIONS,
                                                     prefill["full_scale_g"]))
+        if "led_on" in prefill:
+            self.led_on.set(bool(prefill["led_on"]))
         missing = [n for k, n in (("ssid", "WiFi 이름"), ("pw", "WiFi 비밀번호"),
                                   ("srv_ip", "라즈베리파이 IP"))
                    if k not in prefill]

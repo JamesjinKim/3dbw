@@ -144,7 +144,7 @@ class NvsPage:
 
 def generate_full_nvs(namespace, ssid, password, srv_ip, srv_port,
                       stream_rate, transport, read_mode,
-                      partition_size=0x6000, full_scale_g=None):
+                      partition_size=0x6000, full_scale_g=None, led_on=None):
     """WiFi + 서버 스트리밍 설정을 담은 NVS 파티션 바이너리 생성.
 
     엔트리 순서(펌웨어/Rust툴과 동일):
@@ -156,6 +156,10 @@ def generate_full_nvs(namespace, ssid, password, srv_ip, srv_port,
       None 이면 엔트리를 만들지 않아 기존(Rust 설정툴) 출력과 byte-exact 하게
       유지된다 — 이때 펌웨어는 ±4g 기본값을 적용한다(config_manager.c).
       펌웨어는 키로 조회하므로 엔트리를 맨 뒤에 붙여도 동작에 영향이 없다.
+
+    `led_on` (0/1):
+      상태 LED 사용 여부. 펌웨어는 키가 없거나 0 이면 LED 를 끈다(암실 현장 기본).
+      None 이면 엔트리를 만들지 않는다 (full_scale_g 와 같은 이유).
     """
     if partition_size < PAGE_SIZE * 2:
         raise ValueError("NVS 파티션 크기가 너무 작습니다 (최소 8KB)")
@@ -171,6 +175,8 @@ def generate_full_nvs(namespace, ssid, password, srv_ip, srv_port,
         raise ValueError("transport 는 0(UDP)/1(TCP)/2(USB시리얼) 중 하나여야 합니다")
     if full_scale_g is not None and full_scale_g not in (2, 4, 8, 16):
         raise ValueError("full_scale_g 는 2/4/8/16 중 하나여야 합니다")
+    if led_on is not None and led_on not in (0, 1):
+        raise ValueError("led_on 은 0 또는 1 이어야 합니다")
 
     page = NvsPage()
     page.add_namespace(namespace, NS_INDEX)
@@ -183,6 +189,8 @@ def generate_full_nvs(namespace, ssid, password, srv_ip, srv_port,
     page.add_u8("read_mode", read_mode)
     if full_scale_g is not None:
         page.add_u8("full_scale_g", full_scale_g)
+    if led_on is not None:
+        page.add_u8("led_on", led_on)
 
     first = page.serialize()
     out = bytearray(b"\xff" * partition_size)

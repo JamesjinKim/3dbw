@@ -58,7 +58,7 @@ SCHEMA = 1
 
 # 이력에 남기는 항목. **wifi_pass 는 의도적으로 제외한다.**
 FIELDS = ("slot", "sensor", "ssid", "srv_ip", "srv_port",
-          "rate", "transport", "read_mode", "full_scale_g",
+          "rate", "transport", "read_mode", "full_scale_g", "led_on",
           "fw_version", "fw_package")
 
 
@@ -109,6 +109,7 @@ def record(mac, cfg, *, slot=None, sensor=None, fw_version=None,
         "transport": cfg.get("transport"),
         "read_mode": cfg.get("read_mode"),
         "full_scale_g": cfg.get("full_scale_g"),
+        "led_on": cfg.get("led_on"),
         "fw_version": fw_version,
         "fw_package": fw_package,
     }
@@ -154,6 +155,8 @@ def describe(mac, entry):
                  % (RATE_LABEL.get(entry.get("rate"), entry.get("rate")),
                     entry.get("full_scale_g"),
                     "인터럽트" if entry.get("read_mode") == 1 else "폴링"))
+    if entry.get("led_on") is not None:
+        lines.append("  상태 LED %s" % ("켜짐" if entry["led_on"] else "꺼짐"))
     if entry.get("fw_version"):
         lines.append("  펌웨어 %s%s"
                      % (entry["fw_version"],
