@@ -144,10 +144,12 @@ def parse_boot_log(text, expected=None):
     st.raw = text
 
     for line in text.splitlines():
+        # 실제 줄은 "I (35) app_init: Project name:     iis3dwb" — 앞에 태그의 ':' 가
+        # 있으므로 첫 ':' 로 자르면 "Project name: iis3dwb" 가 통째로 남는다.
         if "Project name:" in line:
-            st.app_name = line.split(":", 1)[1].strip()
+            st.app_name = line.split("Project name:", 1)[1].strip()
         elif "App version:" in line:
-            st.app_version = line.split(":", 1)[1].strip()
+            st.app_version = line.split("App version:", 1)[1].strip()
 
         if CRED_NVS in line:
             st.cred_source = "nvs"
