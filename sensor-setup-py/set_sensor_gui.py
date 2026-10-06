@@ -353,7 +353,7 @@ class SetupApp(tk.Tk):
         self.ssid = tk.StringVar(value=prefs.get("ssid", ""))
         self.pw = tk.StringVar(value=prefs.get("pw", ""))
         self.srv_ip = tk.StringVar(value=prefs.get("srv_ip", ""))
-        self.srv_port = tk.StringVar(value=str(prefs.get("srv_port", "9000")))
+        self.srv_port = tk.StringVar(value=str(prefs.get("srv_port", "9001")))
         self.wifi_widgets = []
         for i, (label, var, show) in enumerate([
                 ("WiFi 이름 (SSID)", self.ssid, None),
@@ -855,14 +855,14 @@ class SetupApp(tk.Tk):
             if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", srv_ip):
                 srv_ip = "0.0.0.0"
             if not srv_port_s.isdigit() or not (1 <= int(srv_port_s) <= 65535):
-                srv_port_s = "9000"
+                srv_port_s = "9001"
         else:
             if not ssid:
                 raise ValueError("WiFi 이름(SSID)을 입력하세요.")
             if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", srv_ip):
                 raise ValueError("라즈베리파이 IP 형식이 올바르지 않습니다. (예: 192.168.0.37)")
             if not srv_port_s.isdigit() or not (1 <= int(srv_port_s) <= 65535):
-                raise ValueError("포트는 1~65535 범위여야 합니다. (기본 9000)")
+                raise ValueError("포트는 1~65535 범위여야 합니다. (기본 9001)")
 
         return {"ssid": ssid, "pw": pw, "srv_ip": srv_ip,
                 "srv_port": int(srv_port_s), "rate": rate,
