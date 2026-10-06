@@ -161,14 +161,19 @@
 <!-- ============================================================ -->
 <h2 id="verify">3. 잘 됐는지 확인</h2>
 <p><code>② 설정 주입</code> 이 끝나면 화면 아래 로그 끝에 결과가 나옵니다. 이렇게 보이면 정상입니다.</p>
-<pre><code>자격증명 출처: NVS (설정툴 주입값) ✅
+<pre><code>펌웨어: iis3dwb 2e73153
+자격증명 출처: NVS (설정툴 주입값) ✅
 펌웨어가 읽은 설정: 서버 10.42.0.2:9001, rate=0, transport=0, fs=±4g
+펌웨어가 읽은 SSID: sht-vib
 상태 LED: 꺼짐
 WiFi: connected (10.42.0.10)
 스트리밍: 시작됨 ✅</code></pre>
 <table>
   <tr><th>줄</th><th>확인할 것</th></tr>
-  <tr><td><code>펌웨어가 읽은 설정</code></td><td>서버 주소·포트가 넣은 값과 같은지</td></tr>
+  <tr><td><code>자격증명 출처: NVS … ✅</code></td><td>넣은 설정을 보드가 쓰고 있는지</td></tr>
+  <tr><td><code>펌웨어가 읽은 설정</code></td><td>서버 주소·포트가 넣은 값과 같은지.
+      <code>rate=0</code> 은 1 kHz, <code>4</code> 는 26.6 kHz 입니다. <code>transport=0</code> 은 WiFi, <code>2</code> 는 USB 직결입니다.</td></tr>
+  <tr><td><code>펌웨어가 읽은 SSID</code></td><td>넣은 무선망 이름과 같은지</td></tr>
   <tr><td><code>상태 LED</code></td><td>체크한 대로(꺼짐/켜짐)인지</td></tr>
   <tr><td><code>WiFi: connected</code></td><td>무선망에 붙었는지. 괄호 안은 센서가 자동으로 받은 주소로, 정할 필요가 없습니다.</td></tr>
   <tr><td><code>스트리밍: 시작됨 ✅</code></td><td>데이터를 보내기 시작했는지</td></tr>
@@ -241,15 +246,15 @@ bash run.sh</code></pre>
 
 <details id="a-screen"><summary>B. 화면 읽는 법</summary><div class="in">
 <h3>진동센서 목록</h3>
-<pre><code>┌ 진동센서 목록 ──────────────────────────────────────────┐
-│ [MAC 주소 확인] [목록만 갱신]                             │
-│  USB 포트     장치      MAC                 이력         │
-│  usb-0:1.1  ttyACM1  9c:13:9e:90:a9:f0    대기    ←선택 │
-│  usb-0:1.2  ttyACM0  9c:13:9e:84:d5:50    완료 16:02    │
-│                                                          │
-│ 대상  9c:13:9e:90:a9:f0   (ttyACM1 · usb-0:1.1)   새 보드  │
-│ [현재 설정 읽기]                                          │
-└──────────────────────────────────────────────────────────┘</code></pre>
+<pre><code>┌ 진동센서 목록 ────────────────────────────────────────────────────────┐
+│ [MAC 주소 확인] [목록만 갱신]                                         │
+│  USB 포트    장치     MAC                 이력                        │
+│  usb-0:1.1  ttyACM1  9c:13:9e:90:a9:f0   대기                  ←선택  │
+│  usb-0:1.2  ttyACM0  9c:13:9e:84:d5:50   완료 16:02 · WiFi UDP :9001  │
+│                                                                       │
+│ 대상  9c:13:9e:90:a9:f0   (ttyACM1 · usb-0:1.1)   새 보드             │
+│ [현재 설정 읽기]                                                      │
+└───────────────────────────────────────────────────────────────────────┘</code></pre>
 <table>
   <tr><th>항목</th><th>뜻</th></tr>
   <tr><td><b>USB 포트</b></td><td>보드가 꽂힌 <b>구멍</b>. 다시 꽂아도 변하지 않습니다.</td></tr>
@@ -340,7 +345,7 @@ bash run.sh</code></pre>
   <li>첫 번째 보드를 클릭해 고르고, <code>대상</code> 줄의 MAC 이 맞는지 확인합니다.</li>
   <li>값을 넣고 ① → ②.</li>
   <li>다음 보드를 골라 <b>수신 포트만 바꾸고</b> ① → ② 를 반복합니다.</li>
-  <li>끝나면 목록의 <b>이력</b> 칸에 모두 <code>완료 HH:MM</code> 이 보입니다.</li>
+  <li>끝나면 목록의 <b>이력</b> 칸에 모두 <code>완료 HH:MM · WiFi UDP :포트</code> 가 보입니다.</li>
 </ol>
 <div class="bad">
   <b>WiFi 센서는 수신 포트를 센서마다 다르게 넣으세요.</b> 같은 포트로 보내면 데이터가 섞여 받을 수 없습니다.
@@ -385,7 +390,7 @@ bash run.sh</code></pre>
    초기화 후에는 <code>② 설정 주입</code> 으로 다시 설정합니다.</p>
 
 <h3>작업 이력</h3>
-<p>설정 주입이 성공하면 MAC 별로 기록되어 목록의 <b>이력</b> 칸에 <code>완료 16:02 · WiFi UDP</code> 처럼 보입니다.
+<p>설정 주입이 성공하면 MAC 별로 기록되어 목록의 <b>이력</b> 칸에 <code>완료 16:02 · WiFi UDP :9001</code> 처럼 보입니다 (USB 직결이면 <code>완료 16:02 · USB 직결</code>).
    자세한 내용은 프로그램 폴더에서 아래 명령으로 봅니다. <b>WiFi 비밀번호는 기록하지 않습니다.</b></p>
 <pre><code>python3 provision_log.py                    # 전체
 python3 provision_log.py 9c:13:9e:90:a9:f0  # 한 보드만</code></pre>
