@@ -70,6 +70,11 @@ def _mmss(sec):
     return ("%d:%02d:%02d" % (h, m, s)) if h else ("%d:%02d" % (m, s))
 
 
+def default_port(name):
+    """WiFi 수신 포트 기본값 — 센서 N → 900N (현장 안내서·센서 라벨 '센서 1 · 9001' 과 같게)."""
+    return 9000 + int(name) if name.isdigit() else 9001
+
+
 def human_minutes_field(m):
     """수집 길이 입력칸 표기 — 5.0 → '5', 0.5 → '0.5'."""
     return ("%g" % m)
@@ -114,6 +119,13 @@ class SensorCard:
         self.src_cb.current(1 if ch.udp_port else 0)
         self.src_cb.bind("<<ComboboxSelected>>", lambda e: self._on_src())
         self.src_cb.pack(side="left", padx=(4, 12))
+        # WiFi 센서는 포트를 따로 바꿀 수 있어야 한다 — 수신을 USB 로 돌렸다 되돌리는
+        # 우회는 USB 가 없는 센서를 목록에서 빼 버린다 (2026-10-06 현장 피드백).
+        self.port_btn = None
+        if ch.udp_port:
+            self.port_btn = ttk.Button(l2, text="포트 %d" % ch.udp_port, width=10,
+                                       command=lambda: app.change_port(ch))
+            self.port_btn.pack(side="left", padx=(0, 12))
         ttk.Label(l2, text="포토센서").pack(side="left")
         self.din_cb = ttk.Combobox(l2, width=15, state="readonly",
                                    values=[l for l, _ in DIN_CHOICES])
@@ -197,6 +209,8 @@ class SensorCard:
         self.stop_btn.configure(state="normal" if rec else "disabled")
         self.din_cb.configure(state="readonly" if idle else "disabled")
         self.src_cb.configure(state="readonly" if idle else "disabled")
+        if self.port_btn:
+            self.port_btn.configure(state="normal" if idle else "disabled")
 
         if rec:
             # 수집 중 — 빨간 배지가 깜빡이고 남은 시간을 보여 준다
@@ -475,8 +489,7 @@ class CollectorApp(tk.Tk):
             return False
         wm = slots.load_wifi_map()
         if wifi:
-            port = self._ask_port(ch.name, 9000 + max(0, int(ch.name) - 1)
-                                  if ch.name.isdigit() else 9000)
+            port = self._ask_port(ch.name, default_port(ch.name))
             if port is None:
                 return False
             wm[ch.name] = port
@@ -490,6 +503,21 @@ class CollectorApp(tk.Tk):
             wm.pop(ch.name, None)
             self.logln("info", "센서 %s ← USB" % ch.name)
         slots.save_wifi_map(wm)
+        self.after_idle(self.reopen)
+        return True
+
+    def change_port(self, ch):
+        """WiFi 센서의 수신 포트만 바꾼다. 바꿨으면 True."""
+        if self.collector.any_recording:
+            messagebox.showwarning(APP_NAME, "수집 중에는 바꿀 수 없습니다.")
+            return False
+        port = self._ask_port(ch.name, ch.udp_port)
+        if port is None or port == ch.udp_port:
+            return False
+        wm = slots.load_wifi_map()
+        wm[ch.name] = port
+        slots.save_wifi_map(wm)
+        self.logln("info", "센서 %s ← WiFi 포트 %d → %d" % (ch.name, ch.udp_port, port))
         self.after_idle(self.reopen)
         return True
 
@@ -511,7 +539,7 @@ class CollectorApp(tk.Tk):
             messagebox.showwarning(APP_NAME, "센서 %s 는 이미 있습니다. 그 센서 칸의 "
                                              "‘수신’ 을 WiFi 로 바꾸세요." % name)
             return
-        port = self._ask_port(name, 9000 + max(0, int(name) - 1) if name.isdigit() else 9000)
+        port = self._ask_port(name, default_port(name))
         if port is None:
             return
         wm = slots.load_wifi_map()
