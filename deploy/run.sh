@@ -34,7 +34,7 @@ if [ -f "$HERE/set_sensor_gui.py" ]; then
 elif [ -f "$HERE/collect_cli.py" ]; then
   KIND=collector
 else
-  echo "❌ 패키지가 손상됐습니다 — tar.gz 를 다시 풀어 그 폴더에서 실행하세요" >&2
+  echo "❌ 패키지가 손상됐습니다 — 받은 zip 을 다시 풀어 그 폴더에서 실행하세요" >&2
   exit 1
 fi
 

@@ -239,7 +239,7 @@ def main(argv=None):
         if ch.garbled:
             print("\n⚠ 센서 %s (%s): 데이터는 들어오지만 IIS3DWB 패킷이 아닙니다.\n"
                   "   통신 속도가 맞지 않는 펌웨어입니다 — 대개 개발용으로 구운 보드입니다.\n"
-                  "   설정툴(iis3dwb-setup)로 ① 펌웨어 굽기 → ② 설정 주입을 다시 하세요."
+                  "   SHT 진동센서 설정으로 ① 펌웨어 굽기 → ② 설정 주입을 다시 하세요."
                   % (n, ch.port), flush=True)
 
     try:

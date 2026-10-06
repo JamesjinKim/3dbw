@@ -470,7 +470,7 @@ class Collector:
             raise PreflightError(
                 "이름이 지정되지 않은 USB 슬롯이 있습니다 (%s).\n"
                 "어느 센서인지 모르는 데이터를 기록하지 않기 위해 시작하지 않습니다.\n"
-                "'슬롯 지정' 으로 이름을 먼저 정하세요."
+                "[센서 번호 지정](글자 화면은 bash run.sh slots --auto)으로 번호를 먼저 정하세요."
                 % ", ".join(p.short_slot for p in res.unknown))
 
         if not channel.receiving:
@@ -512,7 +512,7 @@ class Collector:
             raise PreflightError(
                 "저장 공간이 부족합니다.\n"
                 "필요 %s · 여유 %s (%s × %d대 × %s)\n"
-                "수집 길이를 줄이거나 바이너리 형식을 쓰세요 (용량 1/10)."
+                "수집 길이를 줄이거나 바이너리 형식을 쓰세요 (용량 약 1/11.6)."
                 % (writer_mod.human_bytes(need), writer_mod.human_bytes(free),
                    human_duration(self.minutes), n, self.fmt.upper()))
         return need

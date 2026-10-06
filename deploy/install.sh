@@ -68,7 +68,7 @@ check_vendor() {  # $1 = 모듈 이름
   if python3 -S -c "import sys; sys.path.insert(0, '$HERE/vendor'); import $1" >/dev/null 2>&1; then
     ok "$1 (패키지 내장)"
   else
-    bad "$1 을 패키지에서 불러오지 못했습니다 — tar.gz 를 다시 풀어 보세요"
+    bad "$1 을 패키지에서 불러오지 못했습니다 — 받은 zip 을 다시 풀어 보세요"
   fi
 }
 # 폴더 유무로 건너뛰면 안 된다 — 빠진 것이 곧 손상이다 (폴더째 빠지면 점검을 통과했었다).
