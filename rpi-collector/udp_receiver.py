@@ -9,8 +9,8 @@ CSV로 저장하고, 실시간 처리량/유실률을 표시합니다.
 v2 헤더는 풀스케일(full_scale_g)을 담고 있어 `--fs` 없이도 mg 환산이 정확합니다.
 
 사용법:
-  python3 udp_receiver.py                       # 포트 9000, vibration.csv 저장
-  python3 udp_receiver.py --port 9000 --out vib.csv
+  python3 udp_receiver.py                       # 포트 9001(센서 1), vibration.csv 저장
+  python3 udp_receiver.py --port 9002 --out vib.csv   # 센서 2
   python3 udp_receiver.py --fs 4                # v1 펌웨어용 풀스케일 지정
 """
 
@@ -46,7 +46,8 @@ def local_ip():
 
 def main():
     ap = argparse.ArgumentParser(description="IIS3DWB UDP 수신기")
-    ap.add_argument("--port", type=int, default=9000, help="수신 포트 (기본 9000)")
+    ap.add_argument("--port", type=int, default=9001,
+                    help="수신 포트 (기본 9001 = 센서 1. 센서 N 은 900N)")
     ap.add_argument("--out", default="vibration.csv",
                     help="저장할 CSV 파일 (raw+mg 모두 기록)")
     ap.add_argument("--fs", type=int, default=4, choices=[2, 4, 8, 16],
