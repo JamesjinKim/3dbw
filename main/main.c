@@ -84,11 +84,6 @@ static bool led_hw_init(void)
     if (led_strip_new_rmt_device(&sc, &rc, &s_led_strip) != ESP_OK) return false;
     s_led_ready = true;
     ESP_LOGI(TAG, "상태 LED: WS2812 (GPIO%d)", CONFIG_STATUS_LED_GPIO);
-    ESP_LOGI(TAG, "LED 색 자가진단: 빨강 → 초록 → 파랑 → 꺼짐 (각 0.5초)");
-    led_rgb(255, 0, 0); vTaskDelay(pdMS_TO_TICKS(500));
-    led_rgb(0, 255, 0); vTaskDelay(pdMS_TO_TICKS(500));
-    led_rgb(0, 0, 255); vTaskDelay(pdMS_TO_TICKS(500));
-    led_rgb(0, 0, 0);   vTaskDelay(pdMS_TO_TICKS(500));
     return true;
 }
 #else
@@ -143,11 +138,6 @@ static bool led_hw_init(void)
     led_rgb(0, 0, 0);
     ESP_LOGI(TAG, "상태 LED: 3핀 RGB(PWM)  R=GPIO%d G=GPIO%d B=GPIO%d (%s 에서 켜짐)",
              LED_R, LED_G, LED_B, CONFIG_STATUS_LED_ACTIVE_LOW ? "LOW" : "HIGH");
-    ESP_LOGI(TAG, "LED 자가진단: 빨강 → 초록 → 파랑 → 꺼짐 (각 0.5초)");
-    led_rgb(255, 0, 0); vTaskDelay(pdMS_TO_TICKS(500));
-    led_rgb(0, 255, 0); vTaskDelay(pdMS_TO_TICKS(500));
-    led_rgb(0, 0, 255); vTaskDelay(pdMS_TO_TICKS(500));
-    led_rgb(0, 0, 0);   vTaskDelay(pdMS_TO_TICKS(500));
     return true;
 }
 #endif
@@ -246,13 +236,27 @@ static void led_status_task(void *pv)
     }
 }
 
-/** 상태 LED 초기화 + 자가진단 + 상태 태스크 시작. 실패해도 앱은 계속. */
-static void led_init(void)
+/**
+ * 상태 LED 초기화. 실패해도 앱은 계속.
+ * enabled=false(기본, 암실 현장)면 핀만 잡아 소등 상태로 두고 자가진단·상태 표시를 하지 않는다.
+ * 설정툴 'LED 사용' 을 체크한 센서만 자가진단 + 상태 태스크를 돌린다.
+ */
+static void led_init(bool enabled)
 {
     if (!led_hw_init()) {
         ESP_LOGW(TAG, "상태 LED 초기화 실패 — LED 없이 계속 진행");
         return;
     }
+    led_rgb(0, 0, 0);
+    if (!enabled) {
+        ESP_LOGI(TAG, "상태 LED: 꺼짐 (설정 'LED 사용' 해제 — 소등 유지)");
+        return;
+    }
+    ESP_LOGI(TAG, "LED 자가진단: 빨강 → 초록 → 파랑 → 꺼짐 (각 0.5초)");
+    led_rgb(255, 0, 0); vTaskDelay(pdMS_TO_TICKS(500));
+    led_rgb(0, 255, 0); vTaskDelay(pdMS_TO_TICKS(500));
+    led_rgb(0, 0, 255); vTaskDelay(pdMS_TO_TICKS(500));
+    led_rgb(0, 0, 0);   vTaskDelay(pdMS_TO_TICKS(500));
     ESP_LOGI(TAG, "LED 상태: 대기(파랑 깜빡임) — 전원 ON, 정상 동작 확인 전");
     xTaskCreate(led_status_task, "led_status", 3072, NULL, 3, NULL);
 }
@@ -531,9 +535,6 @@ void app_main(void)
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "");
 
-    // ===== 온보드 RGB LED 초기화 (부팅 직후) =====
-    led_init();
-
     // ===== Config Manager Initialization (NVS) =====
     // WiFi 자격증명 등 영구 설정을 ROM에서 읽기 위해 가장 먼저 초기화
     ESP_LOGI(TAG, "Step 0: Config Manager (NVS) Initialization");
@@ -541,6 +542,10 @@ void app_main(void)
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Config manager 초기화 실패: %s", esp_err_to_name(ret));
     }
+
+    // ===== 상태 LED =====
+    // 켤지 말지가 NVS 설정이라 설정 관리자 뒤에 둔다 (기본 소등 — 암실 현장).
+    led_init(config_manager_led_enabled());
 
     // ===== Serial Protocol Task =====
     // PC 설정 툴 명령을 항상 수신할 수 있도록 백그라운드 태스크 시작

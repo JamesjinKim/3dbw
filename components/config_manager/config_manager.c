@@ -22,6 +22,8 @@ static const char *TAG = "CONFIG_MGR";
 #define NVS_KEY_TRANSP   "transport"
 #define NVS_KEY_READMODE "read_mode"
 #define NVS_KEY_FULLSCALE "full_scale_g"
+/* 상태 LED 사용 여부 — 없으면 소등 (암실 현장 기본) */
+#define NVS_KEY_LED      "led_on"
 
 esp_err_t config_manager_init(void)
 {
@@ -235,6 +237,19 @@ esp_err_t config_manager_load_stream(config_stream_t *cfg)
              cfg->server_ip, cfg->server_port, cfg->rate_step,
              cfg->transport, cfg->full_scale_g);
     return ESP_OK;
+}
+
+/* ===================== 상태 LED ===================== */
+
+bool config_manager_led_enabled(void)
+{
+    uint8_t on = 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, NVS_KEY_LED, &on) != ESP_OK) on = 0;
+        nvs_close(h);
+    }
+    return on != 0;
 }
 
 esp_err_t config_manager_factory_reset(void)

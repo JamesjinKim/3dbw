@@ -51,7 +51,7 @@ TYPE_BLOB_DATA = 0x42
 TYPE_BLOB_IDX = 0x48
 
 DEVCFG_KEYS = ("wifi_ssid", "wifi_pass", "srv_ip", "srv_port",
-               "stream_rate", "transport", "read_mode", "full_scale_g")
+               "stream_rate", "transport", "read_mode", "full_scale_g", "led_on")
 SECRET_KEYS = ("wifi_pass",)
 
 
@@ -186,7 +186,8 @@ def to_gui_prefill(devcfg):
     if devcfg.get("srv_port"):
         out["srv_port"] = int(devcfg["srv_port"])
     for src, dst in (("stream_rate", "rate"), ("transport", "transport"),
-                     ("read_mode", "read_mode"), ("full_scale_g", "full_scale_g")):
+                     ("read_mode", "read_mode"), ("full_scale_g", "full_scale_g"),
+                     ("led_on", "led_on")):
         if src in devcfg:
             out[dst] = int(devcfg[src])
     return out
@@ -205,6 +206,7 @@ def describe(devcfg, *, show_secrets=False):
         "transport": "전송 방식",
         "read_mode": "읽기 방식",
         "full_scale_g": "측정 범위(g)",
+        "led_on": "상태 LED",
     }
     tname = {0: "WiFi UDP", 1: "TCP", 2: "USB 직결(시리얼)"}
     lines = []
@@ -217,6 +219,8 @@ def describe(devcfg, *, show_secrets=False):
             v = "*" * len(str(v)) + " (%d자)" % len(str(v))
         elif k == "transport":
             v = "%s (%s)" % (v, tname.get(v, "?"))
+        elif k == "led_on":
+            v = "%s (%s)" % (v, "켜짐" if v else "꺼짐")
         lines.append("   %-20s %s" % (label.get(k, k), v))
     return "\n".join(lines)
 

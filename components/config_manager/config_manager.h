@@ -104,6 +104,16 @@ esp_err_t config_manager_save_stream(const config_stream_t *cfg);
  */
 esp_err_t config_manager_load_stream(config_stream_t *cfg);
 
+/* ===================== 상태 LED ===================== */
+
+/**
+ * @brief 상태 LED 를 켜도 되는지 (NVS "led_on")
+ *
+ * 키가 없거나 0 이면 false — 암실 현장에서 빛이 새지 않도록 기본은 소등이다.
+ * 설정툴의 'LED 사용' 을 체크해야 켜진다.
+ */
+bool config_manager_led_enabled(void);
+
 /**
  * @brief 저장된 모든 설정 삭제 (공장 초기화)
  *
