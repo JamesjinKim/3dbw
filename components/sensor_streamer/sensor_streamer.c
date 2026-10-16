@@ -25,6 +25,7 @@
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "STREAMER";
@@ -87,7 +88,9 @@ typedef struct __attribute__((packed)) {
     uint32_t seq;           /* 패킷 시퀀스 번호 */
     uint32_t timestamp_ms;  /* 부팅 후 ms */
     uint8_t  full_scale_g;  /* 측정 범위 2/4/8/16 (g) */
-    uint8_t  reserved;      /* 0 — 정렬 및 향후 확장 */
+    int8_t   rssi_dbm;      /* 센서가 받는 AP 신호 세기(dBm, 음수). 0 = 측정 안 됨.
+                             * 예전 'reserved'(항상 0) 자리라 크기·형식이 그대로이고,
+                             * 이 칸을 모르는 수신기는 무시한다. */
 } stream_header_t;
 
 /* 모듈 상태 */
@@ -532,7 +535,17 @@ static void tx_task(void *arg)
     uint16_t collected = 0;  /* 모은 샘플 수 */
     uint8_t *payload = packet + sizeof(stream_header_t);
 
+    /* 신호 세기: 1초에 한 번만 읽어 두고 패킷마다 같은 값을 싣는다 (매 패킷 조회는 낭비).
+     * 미연결이거나 시리얼 모드면 0(측정 안 됨). */
+    int8_t rssi = 0;
+    int64_t rssi_next_us = 0;
+
     while (s.running) {
+        if (s.cfg.transport != STREAM_TRANSPORT_SERIAL && esp_timer_get_time() >= rssi_next_us) {
+            wifi_ap_record_t ap;
+            rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < 0) ? ap.rssi : 0;
+            rssi_next_us = esp_timer_get_time() + 1000000;
+        }
         size_t item_size = 0;
         /* 링버퍼에서 1샘플 꺼내기 (최대 100ms 대기) */
         void *item = xRingbufferReceive(s.ringbuf, &item_size, pdMS_TO_TICKS(100));
@@ -554,7 +567,7 @@ static void tx_task(void *arg)
             h->seq = s.seq++;
             h->timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000);
             h->full_scale_g = s.cfg.full_scale_g;
-            h->reserved = 0;
+            h->rssi_dbm = rssi;
 
             size_t len = sizeof(stream_header_t) + collected * SAMPLE_BYTES;
             int sent = tx_send(packet, len);

@@ -49,7 +49,7 @@ class LinkStats:
 
     __slots__ = ("packets", "samples", "lost", "queue_drops", "resync_bytes",
                  "read_errors", "last_seen", "rate_step", "full_scale_g",
-                 "version", "hz", "mg", "connected")
+                 "version", "hz", "mg", "connected", "rssi")
 
     def __init__(self):
         self.packets = 0
@@ -65,6 +65,7 @@ class LinkStats:
         self.hz = 0.0            # 최근 1초 실효 샘플레이트
         self.mg = (0.0, 0.0, 0.0)  # 최근 샘플 (mg) — 1g 확인용
         self.connected = False
+        self.rssi = None          # 센서가 받는 AP 신호 세기(dBm) — 펌웨어 0.0.14+ WiFi 만, 없으면 None
 
     @property
     def loss_pct(self):
@@ -224,6 +225,7 @@ class SensorLink:
                 st.rate_step = hdr.rate_step
                 st.full_scale_g = hdr.full_scale_g
                 st.version = hdr.version
+                st.rssi = hdr.rssi_dbm
                 st.last_seen = time.monotonic()
                 win_samples += hdr.count
 
@@ -363,6 +365,7 @@ class UdpLink:
                     st.rate_step = hdr.rate_step
                     st.full_scale_g = hdr.full_scale_g
                     st.version = hdr.version
+                    st.rssi = hdr.rssi_dbm
                     st.last_seen = time.monotonic()
                     win_samples += hdr.count
                     if self.recording:

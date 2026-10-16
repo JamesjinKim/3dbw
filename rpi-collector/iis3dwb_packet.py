@@ -8,7 +8,7 @@
 헤더 레이아웃 (packed, little-endian):
 
   v1 (16B): magic(4) version(1) rate_step(1) sample_count(2) seq(4) timestamp_ms(4)
-  v2 (18B): v1 + full_scale_g(1) reserved(1)
+  v2 (18B): v1 + full_scale_g(1) rssi_dbm(1, int8 — 예전 reserved, 0 = 측정 안 됨)
 
 v2 는 v1 뒤에 2바이트를 덧붙인 것이라 앞 16바이트 레이아웃이 같다. 따라서
 `version` 을 읽어 헤더 크기를 정해야 한다. v2 패킷을 v1 으로 파싱하면 샘플
@@ -22,7 +22,7 @@ MAGIC = 0x49495333          # "IIS3"
 MAGIC_LE = MAGIC.to_bytes(4, "little")   # 스트림에서 경계를 찾을 때 쓰는 바이트열
 
 HEADER_V1 = struct.Struct("<IBBHII")     # 16 bytes
-HEADER_V2 = struct.Struct("<IBBHIIBB")   # 18 bytes
+HEADER_V2 = struct.Struct("<IBBHIIBb")   # 18 bytes — 마지막 b 는 rssi_dbm(부호 있음)
 
 # rate_step → Hz (펌웨어 sensor_streamer_rate_hz() 와 일치)
 RATE_HZ = {0: 1000, 1: 3333, 2: 6667, 3: 13333, 4: 26667}
@@ -37,10 +37,10 @@ class Header:
     """파싱된 패킷 헤더. `size` 는 이 패킷의 실제 헤더 바이트 수."""
 
     __slots__ = ("version", "rate_step", "count", "seq", "timestamp_ms",
-                 "full_scale_g", "size")
+                 "full_scale_g", "size", "rssi_dbm")
 
     def __init__(self, version, rate_step, count, seq, timestamp_ms,
-                 full_scale_g, size):
+                 full_scale_g, size, rssi_dbm=None):
         self.version = version
         self.rate_step = rate_step
         self.count = count
@@ -48,6 +48,7 @@ class Header:
         self.timestamp_ms = timestamp_ms
         self.full_scale_g = full_scale_g
         self.size = size
+        self.rssi_dbm = rssi_dbm   # 센서가 받는 AP 신호 세기(dBm). None = 측정 안 됨/예전 펌웨어
 
     @property
     def payload_bytes(self):
@@ -81,14 +82,16 @@ def parse_header(buf, offset=0, default_fs_g=4):
     if version >= 2:
         if len(buf) - offset < HEADER_V2.size:
             return None
-        _, _, rate_step, count, seq, ts, fs_g, _ = HEADER_V2.unpack_from(buf, offset)
+        _, _, rate_step, count, seq, ts, fs_g, rssi = HEADER_V2.unpack_from(buf, offset)
         size = HEADER_V2.size
+        rssi = rssi if rssi < 0 else None   # 0 = 측정 안 됨 (펌웨어 0.0.13 이하는 항상 0)
     else:
         _, _, rate_step, count, seq, ts = HEADER_V1.unpack_from(buf, offset)
         fs_g = default_fs_g
         size = HEADER_V1.size
+        rssi = None
 
-    return Header(version, rate_step, count, seq, ts, fs_g, size)
+    return Header(version, rate_step, count, seq, ts, fs_g, size, rssi)
 
 
 def parse_samples(buf, hdr, offset=0):

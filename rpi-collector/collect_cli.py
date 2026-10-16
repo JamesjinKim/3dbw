@@ -73,11 +73,14 @@ def channel_line(ch):
         prog = "대기" + ("" if not ch.ignored_triggers
                          else " (무시 %d)" % ch.ignored_triggers)
 
-    return ("  %s %-3s %-13s %6.0f/%d Hz ±%-3s |a|%5.0fmg  DIN%d:%-4s  "
+    # 신호 세기 — 펌웨어 0.0.14+ WiFi 센서만. 약하면(-70 미만) ▲ 로 눈에 띄게
+    rssi = st.rssi if ch.receiving else None
+    sig = "" if rssi is None else ("%4ddBm%s " % (rssi, "▲" if rssi < -70 else " "))
+    return ("  %s %-3s %-13s %6.0f/%d Hz ±%-3s %s|a|%5.0fmg  DIN%d:%-4s  "
             "유실%5.2f%% 드롭%d  %s"
             % (live, ch.name, ch.port, st.hz, target,
                ("%dg" % st.full_scale_g) if st.full_scale_g else "?",
-               mag, ch.din, photo, st.loss_pct, st.queue_drops, prog))
+               sig, mag, ch.din, photo, st.loss_pct, st.queue_drops, prog))
 
 
 def cmd_status():

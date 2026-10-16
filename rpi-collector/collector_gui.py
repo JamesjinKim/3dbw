@@ -106,6 +106,10 @@ class SensorCard:
         self.hz.pack(side="left")
         self.fs = tk.Label(l1, text="", width=5, anchor="w")
         self.fs.pack(side="left")
+        # 신호 세기 — 센서(펌웨어 0.0.14+)가 패킷 헤더에 실어 보내는 값. 센서가 장비 함 안,
+        # AP 가 함 밖인 현장에서 함 벽 때문에 신호가 약한지 바로 보이게 한다.
+        self.rssi = tk.Label(l1, text="", width=14, anchor="w")
+        self.rssi.pack(side="left")
         # 폭 고정 — 데이터가 들어온 뒤 글자가 늘어나 창 오른쪽이 잘리지 않게
         self.mg = tk.Label(l1, text="", width=15, anchor="w")
         self.mg.pack(side="left")
@@ -187,6 +191,13 @@ class SensorCard:
         self.hz.configure(text="%s / %s Hz" % ("{:,}".format(int(st.hz)),
                                                "{:,}".format(target) if target else "?"))
         self.fs.configure(text=("±%dg" % st.full_scale_g) if st.full_scale_g else "")
+        if ch.receiving and st.rssi is not None:
+            # -60 보다 강하면 좋음 / -60~-70 보통 / -70 보다 약하면 재접속 지연·유실 위험
+            mark, col = (("●", GREEN) if st.rssi >= -60 else
+                         ("●", AMBER) if st.rssi >= -70 else ("▲", RED))
+            self.rssi.configure(text="신호 %d dBm %s" % (st.rssi, mark), fg=col)
+        else:
+            self.rssi.configure(text="")
         if ch.receiving:
             mag = (st.mg[0] ** 2 + st.mg[1] ** 2 + st.mg[2] ** 2) ** 0.5
             okg = 900 <= mag <= 1100    # 가만히 둔 센서는 중력 1g ≈ 1000 mg
