@@ -33,7 +33,7 @@ typedef enum {
 typedef struct {
     const char *ssid;              /**< WiFi SSID */
     const char *password;          /**< WiFi password */
-    uint8_t max_retry;             /**< Maximum retry attempts */
+    uint8_t max_retry;             /**< 연결 시도 한도 (처음 시도 포함, 1~30). 다 실패하면 FAILED */
     uint8_t auth_mode_threshold;   /**< Minimum authentication mode */
     bool auto_connect;             /**< true=시작 시 자동 연결/재시도, false=대기(스캔만) */
 } wifi_manager_config_t;
@@ -76,6 +76,17 @@ wifi_status_t wifi_manager_get_status(void);
  *     - false: WiFi is not connected
  */
 bool wifi_manager_is_connected(void);
+
+/**
+ * @brief 연결 시도 한도를 모두 써서 재시도를 멈췄는지
+ *        (부팅 때든 끊긴 뒤 재연결 때든). true 면 호출자가 에러를 띄우고 설정을 중지해야 한다.
+ */
+bool wifi_manager_has_failed(void);
+
+/**
+ * @brief 적용 중인 연결 시도 한도 (처음 시도 포함)
+ */
+uint8_t wifi_manager_get_max_retry(void);
 
 /**
  * @brief Get IP address as string

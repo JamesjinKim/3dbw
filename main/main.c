@@ -66,6 +66,7 @@ static bool              s_streaming_mode = false;
 // "이상"으로 판정하면 정상 스트리밍 중에도 LED가 계속 노랑이 되어 고장으로 오인된다.
 // 이 플래그가 true 면 건강 판정에서 WiFi 항목을 아예 제외한다.
 static bool              s_serial_mode = false;
+static char              s_wifi_ssid[33] = "";      // 설정 중지 안내에 쓰는 접속 대상 이름
 
 #if CONFIG_STATUS_LED_WS2812
 // ---------------- WS2812 (DevKit) ----------------
@@ -496,15 +497,19 @@ static esp_err_t init_wifi(void)
     ESP_LOGI(TAG_WIFI, "WiFi 자격증명 출처: Kconfig (개발 빌드 — NVS 무시)");
 #endif
 
+    strncpy(s_wifi_ssid, ssid, sizeof(s_wifi_ssid) - 1);
+    // 연결 시도 한도: NVS "wifi_retry"(설정툴, 1~10) → 없으면 CONFIG_WIFI_MAXIMUM_RETRY(10)
+    uint8_t max_retry = config_manager_wifi_max_retry(CONFIG_WIFI_MAXIMUM_RETRY);
+
     wifi_manager_config_t wifi_config = {
         .ssid = ssid,
         .password = password,
-        .max_retry = CONFIG_WIFI_MAXIMUM_RETRY,
+        .max_retry = max_retry,
         .auth_mode_threshold = CONFIG_WIFI_SCAN_AUTH_MODE_THRESHOLD,
         .auto_connect = true,
     };
 
-    ESP_LOGI(TAG_WIFI, "Connecting to: %s", ssid);
+    ESP_LOGI(TAG_WIFI, "Connecting to: %s (연결 시도 최대 %d회)", ssid, max_retry);
 
     esp_err_t ret = wifi_manager_init(&wifi_config);
     if (ret != ESP_OK) {
@@ -514,13 +519,12 @@ static esp_err_t init_wifi(void)
         return ret;
     }
 
-    ret = wifi_manager_wait_for_connection(30000);
+    // 성공하거나, 시도 한도를 다 써서 실패 신호가 올 때까지 기다린다.
+    // (예전에는 30초만 기다리고 '없이 계속 진행' 해, 나중에 연결돼도 스트리밍을 영영 시작하지 않았다)
+    // 시간 한도는 안전장치일 뿐이다 — 시도 1회는 길어야 수십 초.
+    ret = wifi_manager_wait_for_connection((uint32_t)max_retry * 30000u);
     if (ret != ESP_OK) {
-        printf("\n");
-        printf(COLOR_BG_RED COLOR_WHITE "  ✗ WiFi Connection Failed!  " COLOR_RESET "\n");
-        printf(COLOR_RED "  Could not connect to: %s" COLOR_RESET "\n", ssid);
-        printf("\n");
-        return ret;
+        return ESP_FAIL;
     }
 
     char ip_str[16];
@@ -538,6 +542,40 @@ static esp_err_t init_wifi(void)
     }
 
     return ESP_OK;
+}
+
+/**
+ * WiFi 연결 실패 → 에러를 띄우고 설정을 중지한다. 돌아오지 않는다.
+ *
+ * WiFi 연결은 모든 동작의 첫째 조건이다. 연결 없이 센서를 돌리면 데이터는 어디에도
+ * 도달하지 않는데 장치는 정상처럼 보인다(조용한 고장). 그래서 시도 한도를 다 쓰면
+ * 센서·스트리밍을 시작하지 않고(실행 중이면 멈추고) 이 상태로 머문다.
+ * 시리얼 콘솔에 이유를 10초마다 다시 찍어, 설정 도구나 모니터를 늦게 연결해도 보이게 한다.
+ * 복구: WiFi/AP 를 점검한 뒤 전원 재투입, 또는 설정 도구로 재설정(재시작 포함).
+ */
+static void wifi_fail_halt(const char *phase)
+{
+    uint8_t tries = wifi_manager_get_max_retry();
+    if (s_streaming_mode) {
+        sensor_streamer_stop();
+        s_streaming_mode = false;
+    }
+    s_last_data_tick = xTaskGetTickCount();
+    s_monitor_start_tick = s_last_data_tick;
+    s_led_monitor_started = true;            // LED: WiFi 미연결 → 이상(노랑 빠른 깜빡임)
+
+    printf("\n");
+    printf(COLOR_BG_RED COLOR_WHITE "  ✗ WiFi 연결 실패 — 설정 중지  " COLOR_RESET "\n");
+    printf(COLOR_RED "  %s: '%s' 에 %d회 연결을 시도했지만 모두 실패했습니다." COLOR_RESET "\n",
+           phase, s_wifi_ssid, tries);
+    printf(COLOR_YELLOW "  센서 측정과 데이터 전송을 하지 않습니다." COLOR_RESET "\n");
+    printf(COLOR_YELLOW "  WiFi 이름·비밀번호·AP 전원·거리를 확인한 뒤 전원을 다시 넣거나 설정 도구로 재설정하세요." COLOR_RESET "\n\n");
+
+    while (1) {
+        ESP_LOGE(TAG_WIFI, "WiFi 연결 실패로 설정 중지 (%s, SSID: %s, %d회 시도) — 전원 재투입 또는 재설정 필요",
+                 phase, s_wifi_ssid, tries);
+        vTaskDelay(pdMS_TO_TICKS(10000));
+    }
 }
 
 // ============================================================================
@@ -590,7 +628,7 @@ void app_main(void)
         if (ret == ESP_ERR_NOT_FOUND) {
             ESP_LOGW(TAG_WIFI, "WiFi 미설정 — 설정 툴 대기 중 (센서 기능은 계속 동작)");
         } else if (ret != ESP_OK) {
-            ESP_LOGW(TAG_WIFI, "WiFi 연결 실패 — WiFi 없이 계속 진행");
+            wifi_fail_halt("부팅 연결");      // 돌아오지 않는다
         } else {
             ESP_LOGI(TAG, "WiFi connected successfully!");
         }
@@ -687,9 +725,17 @@ void app_main(void)
         ESP_LOGI(TAG, "스트리밍 비활성 (센서/WiFi/서버설정 중 하나 미충족)");
     }
 
-    // ===== Main Loop (스트리밍 통계 주기 출력) =====
+    // ===== Main Loop (WiFi 감시 1초 · 스트리밍 통계 10초) =====
+    uint32_t loop_sec = 0;
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(10000));
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        // 실행 중 끊긴 뒤 재연결 시도 한도를 다 썼으면 멈춘다 (USB 직결 모드는 WiFi 무관)
+        if (!serial_mode && wifi_manager_has_failed()) {
+            wifi_fail_halt("재연결");        // 돌아오지 않는다
+        }
+        if (++loop_sec % 10) {
+            continue;
+        }
         sensor_streamer_stats_t st;
         sensor_streamer_get_stats(&st);
         if (st.packets_sent > 0 || st.dropped > 0) {

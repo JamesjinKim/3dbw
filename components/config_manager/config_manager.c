@@ -24,6 +24,7 @@ static const char *TAG = "CONFIG_MGR";
 #define NVS_KEY_FULLSCALE "full_scale_g"
 /* 상태 LED 사용 여부 — 없으면 소등 (암실 현장 기본) */
 #define NVS_KEY_LED      "led_on"
+#define NVS_KEY_WIFI_RETRY "wifi_retry"
 
 esp_err_t config_manager_init(void)
 {
@@ -250,6 +251,18 @@ bool config_manager_led_enabled(void)
         nvs_close(h);
     }
     return on != 0;
+}
+
+uint8_t config_manager_wifi_max_retry(uint8_t def)
+{
+    uint8_t v = 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, NVS_KEY_WIFI_RETRY, &v) != ESP_OK) v = 0;
+        nvs_close(h);
+    }
+    if (v >= 1 && v <= 10) return v;
+    return (def >= 1 && def <= 10) ? def : 10;
 }
 
 esp_err_t config_manager_factory_reset(void)

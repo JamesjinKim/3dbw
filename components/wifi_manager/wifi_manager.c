@@ -4,6 +4,14 @@
  *
  * NOTE: Event handlers must NOT block (no vTaskDelay).
  * Retry logic uses a dedicated FreeRTOS timer instead.
+ *
+ * 재시도 정책 (WiFi 연결은 모든 동작의 첫째 조건이다):
+ *  - 연결 시도는 최대 max_retry 회 (처음 시도 포함). 다 실패하면 WIFI_FAIL_BIT 를 올리고
+ *    재시도를 멈춘다. 호출자(main)가 에러를 띄우고 설정을 중지한다.
+ *  - 연결됐다가 끊기면 시도 횟수를 0 부터 다시 센다 (같은 한도로 재연결).
+ *  - 재시도는 '끊김 이벤트' 에만 의존하지 않는다. esp_wifi_connect() 자체가 실패해
+ *    이벤트가 오지 않아도 그 시도를 실패로 세고 다음 시도를 예약한다.
+ *    (예전에는 이 경우 재시도 사슬이 조용히 끊겨, 장치가 살아 있는데 영원히 미연결로 남을 수 있었다)
  */
 
 #include "wifi_manager.h"
@@ -47,14 +55,64 @@ static struct {
 };
 
 /**
+ * @brief 시도 1회 실패를 기록하고, 한도 안이면 다음 시도를 예약한다.
+ *        한도에 닿으면 WIFI_FAIL_BIT 를 올리고 멈춘다. (이벤트 핸들러·타이머 태스크 공용, 블로킹 없음)
+ */
+static void wifi_note_failure(int reason)
+{
+    if (s_wifi_mgr.status == WIFI_STATUS_FAILED) {
+        return;
+    }
+    s_wifi_mgr.retry_count++;
+
+    if (s_wifi_mgr.retry_count >= s_wifi_mgr.max_retry) {
+        s_wifi_mgr.status = WIFI_STATUS_FAILED;
+        xTimerStop(s_retry_timer, 0);
+        xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+        ESP_LOGE(TAG, "WiFi 연결 실패: %d/%d회 시도 모두 실패 (마지막 원인 reason=%d) — 재시도 중단",
+                 s_wifi_mgr.retry_count, s_wifi_mgr.max_retry, reason);
+        return;
+    }
+
+    uint32_t delay_sec;
+    switch (reason) {
+        case 15:  // 4WAY_HANDSHAKE_TIMEOUT
+        case 4:   // ASSOC_EXPIRE
+        case 204: // CONNECTION_FAIL
+            delay_sec = 1;
+            break;
+        case 205: // NO_AP_FOUND
+            delay_sec = 5;
+            break;
+        default:
+            delay_sec = 2;
+            break;
+    }
+    s_wifi_mgr.status = WIFI_STATUS_CONNECTING;
+    ESP_LOGW(TAG, "Will retry in %lu seconds (attempt %d/%d)...",
+             delay_sec, s_wifi_mgr.retry_count + 1, s_wifi_mgr.max_retry);
+    xTimerChangePeriod(s_retry_timer, pdMS_TO_TICKS(delay_sec * 1000), 0);
+    xTimerStart(s_retry_timer, 0);
+}
+
+/**
  * @brief Timer callback for WiFi retry (runs in timer task, safe to call esp_wifi_connect)
  */
 static void wifi_retry_timer_cb(TimerHandle_t xTimer)
 {
-    ESP_LOGI(TAG, "Retrying connection (attempt %d)...",
-             s_wifi_mgr.retry_count);
+    if (s_wifi_mgr.status == WIFI_STATUS_FAILED) {
+        return;
+    }
+    ESP_LOGI(TAG, "Retrying connection (attempt %d/%d)...",
+             s_wifi_mgr.retry_count + 1, s_wifi_mgr.max_retry);
     s_wifi_mgr.status = WIFI_STATUS_CONNECTING;
-    esp_wifi_connect();
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        /* 끊김 이벤트가 오지 않으므로 여기서 실패로 세고 다음 시도를 예약한다 */
+        ESP_LOGW(TAG, "esp_wifi_connect 실패: %s", esp_err_to_name(err));
+        wifi_note_failure(-1);
+    }
 }
 
 /**
@@ -71,9 +129,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                     ESP_LOGI(TAG, "WiFi started (대기 모드 — 자동 연결 안 함)");
                     break;
                 }
-                ESP_LOGI(TAG, "WiFi started, connecting...");
+                ESP_LOGI(TAG, "WiFi started, connecting... (attempt 1/%d)", s_wifi_mgr.max_retry);
                 s_wifi_mgr.status = WIFI_STATUS_CONNECTING;
-                esp_wifi_connect();
+                if (esp_wifi_connect() != ESP_OK) {
+                    wifi_note_failure(-1);
+                }
                 break;
 
             case WIFI_EVENT_STA_DISCONNECTED:
@@ -87,31 +147,17 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                         s_wifi_mgr.status = WIFI_STATUS_DISCONNECTED;
                         break;
                     }
-
-                    s_wifi_mgr.retry_count++;
-
-                    // Retry with delay based on reason
-                    uint32_t delay_sec;
-                    switch (event->reason) {
-                        case 15:  // 4WAY_HANDSHAKE_TIMEOUT
-                        case 4:   // ASSOC_EXPIRE
-                        case 204: // CONNECTION_FAIL
-                            delay_sec = 1;
-                            break;
-                        case 205: // NO_AP_FOUND
-                            delay_sec = 5;
-                            break;
-                        default:
-                            delay_sec = 2;
-                            break;
+                    if (s_wifi_mgr.status == WIFI_STATUS_FAILED) {
+                        break;      /* 이미 한도 초과로 중단됨 */
                     }
-
-                    ESP_LOGW(TAG, "Will retry in %lu seconds (attempt %d)...",
-                             delay_sec, s_wifi_mgr.retry_count);
-                    xTimerChangePeriod(s_retry_timer,
-                                       pdMS_TO_TICKS(delay_sec * 1000),
-                                       0);
-                    xTimerStart(s_retry_timer, 0);
+                    if (s_wifi_mgr.status == WIFI_STATUS_CONNECTED) {
+                        /* 연결돼 있다가 끊김: 같은 한도로 처음부터 재연결 */
+                        ESP_LOGW(TAG, "WiFi 연결 끊김 — 재연결 시작 (최대 %d회)", s_wifi_mgr.max_retry);
+                        s_wifi_mgr.retry_count = 0;
+                        s_wifi_mgr.ip_address[0] = '\0';
+                        xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+                    }
+                    wifi_note_failure(event->reason);
                 }
                 break;
 
@@ -141,6 +187,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             s_wifi_mgr.retry_count = 0;
             s_wifi_mgr.status = WIFI_STATUS_CONNECTED;
             xTimerStop(s_retry_timer, 0);  // Cancel any pending retry
+            xEventGroupClearBits(s_wifi_event_group, WIFI_FAIL_BIT);
             xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
         }
     }
@@ -225,8 +272,11 @@ esp_err_t wifi_manager_init(const wifi_manager_config_t *config)
     wifi_config.sta.pmf_cfg.capable = true;
     wifi_config.sta.pmf_cfg.required = false;
 
-    /* Store max retry count (0 = infinite retry) */
-    s_wifi_mgr.max_retry = config->max_retry;
+    /* 연결 시도 한도 (처음 시도 포함). 0 이나 터무니없는 값은 받지 않는다 —
+     * 무한 재시도는 '조용한 미연결' 을 만든다. */
+    s_wifi_mgr.max_retry = (config->max_retry >= 1 && config->max_retry <= 30)
+                           ? config->max_retry : 10;
+    s_wifi_mgr.retry_count = 0;
     /* 자동 연결 여부 (미설정 대기 모드면 false로 들어옴) */
     s_wifi_mgr.auto_connect = config->auto_connect;
 
@@ -289,6 +339,16 @@ wifi_status_t wifi_manager_get_status(void)
 bool wifi_manager_is_connected(void)
 {
     return (s_wifi_mgr.status == WIFI_STATUS_CONNECTED);
+}
+
+bool wifi_manager_has_failed(void)
+{
+    return (s_wifi_mgr.status == WIFI_STATUS_FAILED);
+}
+
+uint8_t wifi_manager_get_max_retry(void)
+{
+    return s_wifi_mgr.max_retry;
 }
 
 esp_err_t wifi_manager_get_ip_string(char *ip_str, size_t max_len)

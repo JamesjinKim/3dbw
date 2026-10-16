@@ -115,6 +115,14 @@ esp_err_t config_manager_load_stream(config_stream_t *cfg);
 bool config_manager_led_enabled(void);
 
 /**
+ * @brief WiFi 연결 시도 한도 (NVS "wifi_retry", 처음 시도 포함)
+ *
+ * 1~10 이면 그 값, 키가 없거나 범위 밖이면 def(보통 CONFIG_WIFI_MAXIMUM_RETRY=10).
+ * 한도까지 모두 실패하면 장치는 에러를 띄우고 설정을 중지한다.
+ */
+uint8_t config_manager_wifi_max_retry(uint8_t def);
+
+/**
  * @brief 저장된 모든 설정 삭제 (공장 초기화)
  *
  * @return ESP_OK 성공, 그 외 NVS 오류

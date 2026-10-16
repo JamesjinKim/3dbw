@@ -14,9 +14,12 @@ menu "WiFi Configuration"
 
     config WIFI_MAXIMUM_RETRY
         int "Maximum WiFi Retry Count"
+        range 1 10
         default 10
         help
-            Maximum number of retry attempts before giving up on WiFi connection.
+            WiFi 연결 시도 한도 (처음 시도 포함). 부팅 때나 끊긴 뒤 재연결 때 이 횟수를
+            모두 실패하면 장치는 에러를 띄우고 설정을 중지한다 (센서·스트리밍 미시작/정지).
+            NVS "wifi_retry"(설정 도구, 1~10)가 있으면 그 값이 우선한다.
 
     config WIFI_SCAN_AUTH_MODE_THRESHOLD
         int "WiFi Scan Auth Mode Threshold"
