@@ -29,10 +29,13 @@ static EventGroupHandle_t s_wifi_event_group;
 /* Retry timer */
 static TimerHandle_t s_retry_timer;
 
-/* WiFi manager state */
+/* WiFi manager state
+ * 재시도는 끝없이 계속한다 (max_retry 는 저장만 하고 비교하지 않는다).
+ * 연결을 포기하면 장치가 정상처럼 보이면서 데이터를 보내지 않는 조용한 고장이 되므로,
+ * 포기 대신 계속 시도하고 오래 안 되면 main 이 재부팅한다. */
 static struct {
     wifi_status_t status;
-    uint8_t retry_count;
+    uint32_t retry_count;  /* 연속 실패 횟수 (로그용, 연결되면 0) — 무한 재시도라 u8 은 넘친다 */
     uint8_t max_retry;
     bool auto_connect;     /* false면 자동 연결/재시도 안 함 (미설정 대기 모드) */
     esp_netif_t *netif;
@@ -47,14 +50,38 @@ static struct {
 };
 
 /**
+ * @brief 다음 연결 시도를 delay_sec 뒤로 예약 (타이머 1개를 재사용 — 겹쳐 예약돼도 1회만 돈다)
+ */
+static void schedule_retry(uint32_t delay_sec)
+{
+    xTimerChangePeriod(s_retry_timer, pdMS_TO_TICKS(delay_sec * 1000), 0);
+    xTimerStart(s_retry_timer, 0);
+}
+
+/**
+ * @brief esp_wifi_connect() 호출. 호출 자체가 실패하면 끊김 이벤트가 오지 않아
+ *        재시도 사슬이 조용히 끊기므로, 그 경우에도 1회 실패로 세고 다음 시도를 예약한다.
+ */
+static void try_connect(void)
+{
+    s_wifi_mgr.status = WIFI_STATUS_CONNECTING;
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        s_wifi_mgr.retry_count++;
+        ESP_LOGW(TAG, "esp_wifi_connect 실패: %s — 2초 뒤 다시 시도 (attempt %lu)",
+                 esp_err_to_name(err), s_wifi_mgr.retry_count);
+        schedule_retry(2);
+    }
+}
+
+/**
  * @brief Timer callback for WiFi retry (runs in timer task, safe to call esp_wifi_connect)
  */
 static void wifi_retry_timer_cb(TimerHandle_t xTimer)
 {
-    ESP_LOGI(TAG, "Retrying connection (attempt %d)...",
+    ESP_LOGI(TAG, "Retrying connection (attempt %lu)...",
              s_wifi_mgr.retry_count);
-    s_wifi_mgr.status = WIFI_STATUS_CONNECTING;
-    esp_wifi_connect();
+    try_connect();
 }
 
 /**
@@ -72,8 +99,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                     break;
                 }
                 ESP_LOGI(TAG, "WiFi started, connecting...");
-                s_wifi_mgr.status = WIFI_STATUS_CONNECTING;
-                esp_wifi_connect();
+                try_connect();
                 break;
 
             case WIFI_EVENT_STA_DISCONNECTED:
@@ -90,28 +116,31 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 
                     s_wifi_mgr.retry_count++;
 
-                    // Retry with delay based on reason
+                    // 끊김 원인별 재시도 간격. 번호 대신 ESP-IDF 이름을 쓴다 — 예전 코드는
+                    // 204/205 의 뜻을 바꿔 적어, 재연결 때 흔한 CONNECTION_FAIL(205)에 5초를 쉬었다.
+                    // 센서를 다시 꽂으면 AP 가 이전 접속을 정리하는 동안 AUTH_EXPIRE·COMEBACK·
+                    // CONNECTION_FAIL 로 1~2번 거절하므로, 이런 일시적 거절은 1초 뒤 바로 다시 시도한다.
                     uint32_t delay_sec;
                     switch (event->reason) {
-                        case 15:  // 4WAY_HANDSHAKE_TIMEOUT
-                        case 4:   // ASSOC_EXPIRE
-                        case 204: // CONNECTION_FAIL
+                        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+                        case WIFI_REASON_HANDSHAKE_TIMEOUT:
+                        case WIFI_REASON_AUTH_EXPIRE:
+                        case WIFI_REASON_ASSOC_EXPIRE:
+                        case WIFI_REASON_CONNECTION_FAIL:
+                        case WIFI_REASON_ASSOC_COMEBACK_TIME_TOO_LONG:
                             delay_sec = 1;
                             break;
-                        case 205: // NO_AP_FOUND
-                            delay_sec = 5;
-                            break;
-                        default:
+                        default:   /* NO_AP_FOUND(AP 꺼짐) 등 — 스캔 자체가 수 초 걸린다 */
                             delay_sec = 2;
                             break;
                     }
 
-                    ESP_LOGW(TAG, "Will retry in %lu seconds (attempt %d)...",
+                    /* 연결돼 있다가 끊긴 경우도 여기로 온다 → 상태를 내려야 is_connected() 가 거짓이 된다 */
+                    s_wifi_mgr.status = WIFI_STATUS_CONNECTING;
+                    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+                    ESP_LOGW(TAG, "Will retry in %lu seconds (attempt %lu)...",
                              delay_sec, s_wifi_mgr.retry_count);
-                    xTimerChangePeriod(s_retry_timer,
-                                       pdMS_TO_TICKS(delay_sec * 1000),
-                                       0);
-                    xTimerStart(s_retry_timer, 0);
+                    schedule_retry(delay_sec);
                 }
                 break;
 

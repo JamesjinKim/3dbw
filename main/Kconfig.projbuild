@@ -18,6 +18,15 @@ menu "WiFi Configuration"
         help
             Maximum number of retry attempts before giving up on WiFi connection.
 
+    config WIFI_RESTART_IF_DOWN_SEC
+        int "Restart if WiFi stays disconnected (seconds, 0 = never)"
+        range 0 3600
+        default 300
+        help
+            WiFi 가 이 시간(초) 동안 계속 연결되지 않으면 재부팅해 처음부터 다시 시도한다.
+            재시도 자체는 끝없이 계속되므로 보통은 필요 없고, WiFi 드라이버가 드물게
+            멈춘 경우를 위한 안전장치다. 10초 단위로 확인한다. 0 이면 재부팅하지 않는다.
+
     config WIFI_SCAN_AUTH_MODE_THRESHOLD
         int "WiFi Scan Auth Mode Threshold"
         default 0

@@ -16,6 +16,7 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_system.h"
 #include "led_strip.h"
 #include "wifi_manager.h"
 #include "config_manager.h"
@@ -66,6 +67,9 @@ static bool              s_streaming_mode = false;
 // "이상"으로 판정하면 정상 스트리밍 중에도 LED가 계속 노랑이 되어 고장으로 오인된다.
 // 이 플래그가 true 면 건강 판정에서 WiFi 항목을 아예 제외한다.
 static bool              s_serial_mode = false;
+// WiFi 가 설정·기동되어 배경에서 연결을 시도하고 있는가 (부팅 때 연결 성공 여부와 무관).
+// true 면 스트리머를 시작하고, 오래 못 붙으면 main loop 가 재부팅한다.
+static bool              s_wifi_running = false;
 
 #if CONFIG_STATUS_LED_WS2812
 // ---------------- WS2812 (DevKit) ----------------
@@ -288,6 +292,7 @@ static void led_init(bool enabled)
 #define COLOR_WHITE   "\033[1;37m"
 #define COLOR_BG_GREEN  "\033[42m"
 #define COLOR_BG_RED    "\033[41m"
+#define COLOR_BG_YELLOW "\033[43m"
 
 
 // ============================================================================
@@ -514,13 +519,15 @@ static esp_err_t init_wifi(void)
         return ret;
     }
 
+    // 부팅 때는 30초만 기다린다. 못 붙어도 wifi_manager 가 배경에서 계속 재시도하고,
+    // 스트리머는 연결과 무관하게 시작되므로(app_main Step 4) 연결되는 순간 전송이 이어진다.
     ret = wifi_manager_wait_for_connection(30000);
     if (ret != ESP_OK) {
         printf("\n");
-        printf(COLOR_BG_RED COLOR_WHITE "  ✗ WiFi Connection Failed!  " COLOR_RESET "\n");
-        printf(COLOR_RED "  Could not connect to: %s" COLOR_RESET "\n", ssid);
+        printf(COLOR_BG_YELLOW COLOR_WHITE "  ⏳ WiFi 아직 연결 안 됨 — 계속 시도 중  " COLOR_RESET "\n");
+        printf(COLOR_YELLOW "  대상: %s (연결되면 자동으로 데이터 전송 시작)" COLOR_RESET "\n", ssid);
         printf("\n");
-        return ret;
+        return ESP_ERR_TIMEOUT;
     }
 
     char ip_str[16];
@@ -589,9 +596,15 @@ void app_main(void)
         ret = init_wifi();
         if (ret == ESP_ERR_NOT_FOUND) {
             ESP_LOGW(TAG_WIFI, "WiFi 미설정 — 설정 툴 대기 중 (센서 기능은 계속 동작)");
+        } else if (ret == ESP_ERR_TIMEOUT) {
+            // 예전에는 여기서 'WiFi 없이 계속 진행' 하고 스트리밍을 영영 시작하지 않았다.
+            // (나중에 배경 재시도로 붙어 ping 은 되는데 데이터는 안 오는 상태가 됐다)
+            s_wifi_running = true;
+            ESP_LOGW(TAG_WIFI, "WiFi 연결 지연 — 배경에서 계속 시도하고, 연결되면 자동으로 전송");
         } else if (ret != ESP_OK) {
-            ESP_LOGW(TAG_WIFI, "WiFi 연결 실패 — WiFi 없이 계속 진행");
+            ESP_LOGW(TAG_WIFI, "WiFi 초기화 실패 — WiFi 없이 계속 진행");
         } else {
+            s_wifi_running = true;
             ESP_LOGI(TAG, "WiFi connected successfully!");
         }
     } else {
@@ -615,9 +628,11 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));
 
     // 스트리밍 활성 여부 미리 판단 (스트리밍이면 모니터링 태스크와 센서 경합 방지)
-    // 시리얼 모드는 WiFi 연결이 필요 없다.
+    // 시리얼 모드는 WiFi 연결이 필요 없다. WiFi 모드는 '지금 연결됨'이 아니라
+    // 'WiFi 가 기동되어 연결을 시도 중'이면 시작한다 — 전송 태스크는 미연결 동안의
+    // 전송 실패를 세기만 하고 계속 돌다가, 연결되면 그대로 전송한다.
     bool streaming_active = (iis3dwb_initialized && has_stream
-                             && (serial_mode || wifi_manager_is_connected()));
+                             && (serial_mode || s_wifi_running));
 
     // ===== Start IIS3DWB Sensor Reading Task =====
     if (iis3dwb_initialized && !streaming_active) {
@@ -644,10 +659,9 @@ void app_main(void)
     s_led_monitor_started = true;
 
     // ===== Step 4: 센서 데이터 스트리밍 =====
-    // 조건: 센서 정상 + 스트리밍 설정 존재 + (시리얼 모드이거나 WiFi 연결됨)
-    // 시리얼 모드는 WiFi 연결이 필요 없다.
-    bool can_stream = iis3dwb_initialized && has_stream &&
-                      (serial_mode || wifi_manager_is_connected());
+    // 조건: 센서 정상 + 스트리밍 설정 존재 + (시리얼 모드이거나 WiFi 기동됨)
+    // streaming_active 와 같은 조건이어야 한다 (위 Step 3 에서 모니터링 태스크를 건너뛰었다).
+    bool can_stream = streaming_active;
 
     if (can_stream) {
         /* 시리얼(USB 직결) 모드의 설정 복구는 PC 설정 툴이 esptool 경로로
@@ -687,9 +701,25 @@ void app_main(void)
         ESP_LOGI(TAG, "스트리밍 비활성 (센서/WiFi/서버설정 중 하나 미충족)");
     }
 
-    // ===== Main Loop (스트리밍 통계 주기 출력) =====
+    // ===== Main Loop (스트리밍 통계 주기 출력 + WiFi 장기 미연결 시 재부팅) =====
+    // 재부팅은 WiFi 드라이버가 드물게 멈춘 경우의 안전장치다. 정지가 아니라 처음부터
+    // 다시 시도하는 것이라 사람 손이 필요 없다 (AP 가 오래 꺼져 있으면 이 주기로 반복).
+    uint32_t wifi_down_sec = 0;
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(10000));
+#if CONFIG_WIFI_RESTART_IF_DOWN_SEC > 0
+        if (s_wifi_running && !wifi_manager_is_connected()) {
+            wifi_down_sec += 10;
+            if (wifi_down_sec >= CONFIG_WIFI_RESTART_IF_DOWN_SEC) {
+                ESP_LOGE(TAG_WIFI, "WiFi %lu초 동안 연결 안 됨 — 재부팅해 처음부터 다시 시도",
+                         wifi_down_sec);
+                vTaskDelay(pdMS_TO_TICKS(200));   // 로그가 나갈 시간
+                esp_restart();
+            }
+        } else {
+            wifi_down_sec = 0;
+        }
+#endif
         sensor_streamer_stats_t st;
         sensor_streamer_get_stats(&st);
         if (st.packets_sent > 0 || st.dropped > 0) {
