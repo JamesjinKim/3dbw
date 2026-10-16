@@ -38,7 +38,19 @@ static struct {
     struct sockaddr_in owner;     /* 데이터를 받을 수집기 주소 (SUB 를 보낸 주소·포트) */
     uint16_t session;
     int64_t last_seen_us;
+    int rssi;                     /* 마지막으로 읽은 WiFi 신호 세기 (dBm), 0 = 모름 */
 } L = { .disc_sock = -1, .ctl_sock = -1 };
+
+/* WiFi 신호 세기를 읽어 패킷 헤더·찾기 응답에 쓴다 (1초마다) */
+static void update_rssi(void)
+{
+    int r = 0;
+    if (!wifi_manager_is_connected() || esp_wifi_sta_get_rssi(&r) != ESP_OK || r >= 0 || r < -127) {
+        r = 0;
+    }
+    L.rssi = r;
+    sensor_streamer_set_rssi((int8_t)r);
+}
 
 static int open_udp(uint16_t port)
 {
@@ -84,10 +96,10 @@ static void send_hello(const struct sockaddr_in *to)
     snprintf(buf, sizeof(buf),
              MSG_PREFIX "HELLO {\"proto\":1,\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
              "\"name\":\"%s\",\"ip\":\"%s\",\"mode\":\"%s\",\"port\":%u,\"dest\":%s,"
-             "\"fw\":\"%s\",\"rate_step\":%u,\"fs\":%u,\"busy\":%s}",
+             "\"fw\":\"%s\",\"rate_step\":%u,\"fs\":%u,\"busy\":%s,\"rssi\":%d}",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
              L.name, ip, L.cfg.server_mode ? "server" : "client", L.cfg.port, dest,
-             esp_app_get_description()->version, L.cfg.rate_step, L.cfg.full_scale_g, busy);
+             esp_app_get_description()->version, L.cfg.rate_step, L.cfg.full_scale_g, busy, L.rssi);
     reply(L.disc_sock, to, buf);
 }
 
@@ -184,7 +196,12 @@ static void link_task(void *arg)
 {
     char buf[RX_BUF];
     struct sockaddr_in from;
+    int64_t next_rssi_us = 0;
     while (1) {
+        if (esp_timer_get_time() >= next_rssi_us) {
+            update_rssi();
+            next_rssi_us = esp_timer_get_time() + 1000000;
+        }
         fd_set rf;
         FD_ZERO(&rf);
         int maxfd = -1;

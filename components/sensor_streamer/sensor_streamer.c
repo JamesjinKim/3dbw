@@ -87,7 +87,8 @@ typedef struct __attribute__((packed)) {
     uint32_t seq;           /* 패킷 시퀀스 번호 */
     uint32_t timestamp_ms;  /* 부팅 후 ms */
     uint8_t  full_scale_g;  /* 측정 범위 2/4/8/16 (g) */
-    uint8_t  reserved;      /* 0 — 정렬 및 향후 확장 */
+    int8_t   wifi_rssi;     /* 센서가 받는 WiFi 신호 세기 (dBm, 1초마다 갱신). 0 = 모름
+                             * (예전 이름 reserved — 구 펌웨어는 늘 0 이라 수신 측은 0 을 '없음' 으로 본다) */
 } stream_header_t;
 
 /* 모듈 상태 */
@@ -115,6 +116,9 @@ static struct {
     bool has_dest;
     bool seq_reset;              /* 새 구독 → tx_task 가 다음 패킷부터 seq 를 0 으로 */
 } s = {0};
+
+/* WiFi 신호 세기 — 링크 태스크가 1초마다 넣고 전송 태스크가 헤더에 싣는다 (s 와 따로: start 의 memset 대상 아님) */
+static volatile int8_t s_rssi = 0;
 
 /* 목적지 교체는 링크 태스크, 사용은 전송 태스크 — 짧은 임계구역으로 묶는다 */
 static portMUX_TYPE s_dest_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -578,7 +582,7 @@ static void tx_task(void *arg)
             h->seq = s.seq++;
             h->timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000);
             h->full_scale_g = s.cfg.full_scale_g;
-            h->reserved = 0;
+            h->wifi_rssi = s_rssi;
 
             size_t len = sizeof(stream_header_t) + collected * SAMPLE_BYTES;
             int sent = tx_send(packet, len);
@@ -856,6 +860,11 @@ void sensor_streamer_clear_dest(void)
     taskENTER_CRITICAL(&s_dest_mux);
     s.has_dest = false;
     taskEXIT_CRITICAL(&s_dest_mux);
+}
+
+void sensor_streamer_set_rssi(int8_t rssi_dbm)
+{
+    s_rssi = rssi_dbm;
 }
 
 bool sensor_streamer_has_dest(void)
