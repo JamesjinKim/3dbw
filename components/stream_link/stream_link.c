@@ -70,12 +70,12 @@ static void send_hello(const struct sockaddr_in *to)
 {
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    char ip[16] = "", busy[24] = "null", dest[32] = "null";
+    char ip[16] = "", busy[32] = "null", dest[32] = "null";
     wifi_manager_get_ip_string(ip, sizeof(ip));
     if (L.subscribed) {
         char o[16];
         ip_of(&L.owner, o, sizeof(o));
-        snprintf(busy, sizeof(busy), "\"%s\"", o);
+        snprintf(busy, sizeof(busy), "\"%s:%u\"", o, ntohs(L.owner.sin_port));
     }
     if (!L.cfg.server_mode) {
         snprintf(dest, sizeof(dest), "\"%s:%u\"", L.dest_ip, L.cfg.port);
@@ -109,19 +109,31 @@ static void handle_ctl(const char *msg, const struct sockaddr_in *from)
     unsigned sess = 0;
 
     if (strncmp(msg, "SUB", 3) == 0 && (msg[3] == '\0' || msg[3] == ' ')) {
-        /* 다른 수집기가 쓰는 중이면 거절. 같은 IP 면 (수집기 재시작) 새 세션으로 넘겨준다 */
-        if (L.subscribed && L.owner.sin_addr.s_addr != from->sin_addr.s_addr) {
+        /* 수집기는 "IP + 포트" 로 구분한다. 수신기는 늘 같은 포트(9001…)를 쓰므로 재시작해도
+         * 같은 주소다 → 아래의 세션 유지로 이어진다. 다른 주소는 같은 PC 라도 거절한다
+         * (예전 "같은 IP 면 넘겨받기" 는 같은 PC 의 두 프로그램이 세션을 서로 빼앗았다).
+         * 넘겨받기는 관리용 "SUB FORCE" 로만 한다. */
+        bool force = (strncmp(msg, "SUB FORCE", 9) == 0);
+        bool same_addr = L.subscribed && L.owner.sin_addr.s_addr == from->sin_addr.s_addr
+                         && L.owner.sin_port == from->sin_port;
+        if (L.subscribed && !same_addr && !force) {
             char o[16];
             ip_of(&L.owner, o, sizeof(o));
-            snprintf(buf, sizeof(buf), MSG_PREFIX "BUSY %s", o);
+            snprintf(buf, sizeof(buf), MSG_PREFIX "BUSY %s:%u", o, ntohs(L.owner.sin_port));
             reply(L.ctl_sock, from, buf);
-            ESP_LOGW(TAG, "구독 거절: %s (이미 %s 가 수집 중)", from_ip, o);
+            ESP_LOGW(TAG, "구독 거절: %s:%u (이미 %s:%u 가 수집 중)", from_ip, ntohs(from->sin_port),
+                     o, ntohs(L.owner.sin_port));
             return;
+        }
+        if (L.subscribed && !same_addr && force) {
+            char o[16];
+            ip_of(&L.owner, o, sizeof(o));
+            ESP_LOGW(TAG, "강제 구독: %s:%u 가 %s:%u 의 세션을 넘겨받음", from_ip, ntohs(from->sin_port),
+                     o, ntohs(L.owner.sin_port));
         }
         /* 같은 수집기(주소·포트)가 다시 보낸 SUB = OK 가 유실됐다 → 세션을 유지하고 OK 만 다시 보낸다.
          * 새 세션을 만들면 seq 가 0 으로 돌아가 수집기 쪽에 가짜 끊김이 생긴다. */
-        if (L.subscribed && L.owner.sin_addr.s_addr == from->sin_addr.s_addr
-            && L.owner.sin_port == from->sin_port) {
+        if (same_addr) {
             L.last_seen_us = esp_timer_get_time();
             snprintf(buf, sizeof(buf), MSG_PREFIX "OK %04x %d %d", L.session,
                      STREAM_LINK_KEEPALIVE_MS, STREAM_LINK_TIMEOUT_MS);
@@ -138,7 +150,8 @@ static void handle_ctl(const char *msg, const struct sockaddr_in *from)
         reply(L.ctl_sock, from, buf);
         ESP_LOGI(TAG, "구독 시작 ← %s:%u (세션 %04x) — 전송 시작", from_ip, ntohs(from->sin_port), L.session);
     } else if (sscanf(msg, "KEEP %x", &sess) == 1) {
-        if (L.subscribed && sess == L.session && L.owner.sin_addr.s_addr == from->sin_addr.s_addr) {
+        if (L.subscribed && sess == L.session && L.owner.sin_addr.s_addr == from->sin_addr.s_addr
+            && L.owner.sin_port == from->sin_port) {
             L.last_seen_us = esp_timer_get_time();
             snprintf(buf, sizeof(buf), MSG_PREFIX "OK %04x", L.session);
         } else {
@@ -146,7 +159,8 @@ static void handle_ctl(const char *msg, const struct sockaddr_in *from)
         }
         reply(L.ctl_sock, from, buf);
     } else if (sscanf(msg, "UNSUB %x", &sess) == 1) {
-        if (L.subscribed && sess == L.session && L.owner.sin_addr.s_addr == from->sin_addr.s_addr) {
+        if (L.subscribed && sess == L.session && L.owner.sin_addr.s_addr == from->sin_addr.s_addr
+            && L.owner.sin_port == from->sin_port) {
             drop_subscription("수집기 해지");
         }
         reply(L.ctl_sock, from, MSG_PREFIX "BYE");
