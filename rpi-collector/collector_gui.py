@@ -339,6 +339,10 @@ class CollectorApp(tk.Tk):
         self.reopen_btn.pack(side="left", padx=6)
         self.wifi_btn = ttk.Button(top, text="WiFi 센서 추가", command=self.on_add_wifi)
         self.wifi_btn.pack(side="left")
+        # 도움말·로그 저장은 맨 아래 줄 대신 여기 둔다 — 센서 2대면 창이 화면보다 길어져
+        # 맨 아래 버튼과 로그가 화면 밖으로 밀렸다 (2026-10-16)
+        ttk.Button(top, text="로그 저장", command=self.on_save_log).pack(side="right")
+        ttk.Button(top, text="도움말", command=self.on_help).pack(side="right", padx=6)
 
         # 연결 상황 안내 (번호 없는 슬롯 · 일부만 연결 · 센서 없음)
         self.banner = tk.Label(body, text="", anchor="w", justify="left")
@@ -401,23 +405,37 @@ class CollectorApp(tk.Tk):
         # ===== 최근 수집 =====
         rf = ttk.LabelFrame(body, text=" 최근 수집 ")
         rf.grid(row=r, column=0, sticky="ew", padx=12, pady=4); r += 1
-        self.recent = tk.Listbox(rf, height=4, width=74, font=("monospace", 9))
+        self.recent = tk.Listbox(rf, height=3, width=74, font=("monospace", 9))
         self.recent.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 4))
         self._recent_dirs = []
         bf = ttk.Frame(rf); bf.grid(row=1, column=0, sticky="w", padx=10, pady=(0, 8))
         ttk.Button(bf, text="폴더 열기", command=self.on_open_folder).pack(side="left")
 
         # ===== 로그 =====
-        self.log = tk.Text(body, height=4, width=76, wrap="word", state="disabled")
-        self.log.grid(row=r, column=0, padx=12, pady=(6, 4)); r += 1
+        # 창 크기에 맞춰 가로·세로로 늘어나고(남는 높이는 모두 로그가 가져간다) 스크롤된다.
+        # 연결 끊김·재개·재부팅·신호 세기가 쌓이므로 예전처럼 4줄 고정이면 금방 밀려난다.
+        lf = ttk.LabelFrame(body, text=" 로그 ")
+        lf.grid(row=r, column=0, sticky="nsew", padx=12, pady=(6, 10))
+        log_row = r; r += 1
+        lf.columnconfigure(0, weight=1)
+        lf.rowconfigure(0, weight=1)
+        self.log = tk.Text(lf, height=5, width=40, wrap="word", state="disabled",
+                           font=("monospace", 9))
+        log_sb = ttk.Scrollbar(lf, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=log_sb.set)
+        self.log.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=6)
+        log_sb.grid(row=0, column=1, sticky="ns", padx=(0, 6), pady=6)
+        # 로그 위에서 휠을 굴리면 로그만 스크롤한다 ("break" 로 창 전체 스크롤로 번지지 않게)
+        for seq, d in (("<Button-4>", -3), ("<Button-5>", 3)):
+            self.log.bind(seq, lambda e, dd=d: (self.log.yview_scroll(dd, "units"), "break")[1])
+        self.log.bind("<MouseWheel>", lambda e: (
+            self.log.yview_scroll(-3 if e.delta > 0 else 3, "units"), "break")[1])
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(log_row, weight=1)
         for kind, color in (("warn", AMBER), ("error", RED), ("started", "#246"),
                             ("finished", GREEN)):
             self.log.tag_configure(kind, foreground=color)
 
-        foot = ttk.Frame(body)
-        foot.grid(row=r, column=0, sticky="ew", padx=12, pady=(0, 10))
-        ttk.Button(foot, text="도움말", command=self.on_help).pack(side="left")
-        ttk.Button(foot, text="로그 저장", command=self.on_save_log).pack(side="left", padx=6)
 
     # ================================================================
     # 연결
@@ -659,7 +677,7 @@ class CollectorApp(tk.Tk):
             refresh_recent = False
             while True:
                 kind, msg = self.events.get_nowait()
-                self.logln(kind, msg)
+                self.logln(kind, msg, to_file=False)   # 수집기가 이미 파일에 남겼다
                 if "완료" in msg:
                     refresh_recent = True
         except queue.Empty:
@@ -687,6 +705,7 @@ class CollectorApp(tk.Tk):
             b.configure(state="disabled" if rec else "normal")
         if refresh_recent:
             self._refresh_recent()
+        self._fit_body()
         self.after(REFRESH_MS, self._tick)
 
     def _slow_tick(self):
@@ -749,7 +768,9 @@ class CollectorApp(tk.Tk):
     # ================================================================
     # 기타
     # ================================================================
-    def logln(self, kind, msg):
+    def logln(self, kind, msg, to_file=True):
+        if to_file:
+            self.collector.file_log(kind, msg)
         self.log.configure(state="normal")
         self.log.insert("end", "%s  %s\n" % (time.strftime("%H:%M:%S"), msg),
                         kind if kind in ("warn", "error", "started", "finished") else ())
@@ -804,7 +825,17 @@ class CollectorApp(tk.Tk):
 
     def _on_canvas_configure(self, e):
         self.canvas.itemconfigure(self._body_id, width=e.width)
+        self._fit_body()
         self._sync_scrollbar()
+
+    def _fit_body(self):
+        """본문 높이를 창 높이에 맞춘다 — 창이 내용보다 크면 남는 높이를 로그가 갖고,
+        작으면 내용 높이 그대로 두어 창 스크롤바로 내려 본다. 센서 칸·안내가 바뀌어
+        필요한 높이가 달라질 수 있어 주기적으로도 부른다 (값이 같으면 아무것도 안 함)."""
+        h = max(self.canvas.winfo_height(), self.body.winfo_reqheight())
+        if h != getattr(self, "_body_h", None):
+            self._body_h = h
+            self.canvas.itemconfigure(self._body_id, height=h)
 
     def _on_yscroll(self, first, last):
         self.vsb.set(first, last)
@@ -825,11 +856,10 @@ class CollectorApp(tk.Tk):
     def _autosize(self):
         self.update_idletasks()
         w = self.body.winfo_reqwidth() + 24
-        h = self.body.winfo_reqheight() + 8
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         avail_h = max(320, sh - self.MARGIN_TOP - self.MARGIN_BOTTOM)
         w = min(w, int(sw * 0.95))
-        h = min(h, avail_h)
+        h = avail_h          # 화면 높이에 맞춘다 — 남는 높이는 로그 창이 쓴다
         x = max(0, (sw - w) // 2)
         y = self.MARGIN_TOP + max(0, (avail_h - h) // 2)
         self.geometry("%dx%d+%d+%d" % (w, h, x, y))

@@ -228,6 +228,14 @@ class Channel:
         self._base_packets = self.link.stats.packets
         self._base_lost = self.link.stats.lost
         self._base_resync = self.link.stats.resync_bytes
+        st0 = self.link.stats
+        self._base_gaps = st0.gaps
+        self._base_reboots = st0.reboots
+        # 신호 세기 통계는 수집 1회분만 남긴다 (최저·최고는 빼서 구할 수 없으므로 초기화)
+        st0.rssi_n = 0
+        st0.rssi_sum = 0
+        st0.rssi_min = None
+        st0.rssi_max = None
 
         ext = "csv" if self.fmt == "csv" else "bin"
         path = self.run_dir / ("run_%04d.%s" % (self.run_index, ext))
@@ -276,6 +284,12 @@ class Channel:
         pkts = st.packets - self._base_packets
         loss_pct = (100.0 * lost / (pkts + lost)) if (pkts + lost) else 0.0
         size = os.path.getsize(w.path) if os.path.exists(w.path) else 0
+        gaps = st.gaps - getattr(self, "_base_gaps", st.gaps)
+        reboots = st.reboots - getattr(self, "_base_reboots", st.reboots)
+        rssi = None
+        if st.rssi_n:
+            rssi = {"min": st.rssi_min, "avg": round(st.rssi_sum / st.rssi_n, 1),
+                    "max": st.rssi_max}
 
         # 기대 샘플 수와 대조한다. **메타를 쓰기 전에** 구해야 파일에 남는다.
         #
@@ -322,6 +336,10 @@ class Channel:
             "photo_active_low": self.trigger.active_low,
             "write_error": w.error,
             "shortfall": shortfall,
+            # 연결 품질 — 유실이 생긴 수집을 나중에 볼 때 원인 추적용
+            "rssi_dbm": rssi,             # 센서 WiFi 신호 세기 {min, avg, max} (없으면 null)
+            "dropouts": gaps,             # 수집 중 데이터가 3초 넘게 끊긴 횟수
+            "sensor_reboots": reboots,    # 수집 중 센서 재부팅 감지 횟수
         }
         try:
             (self.run_dir / ("run_%04d.json" % self.run_index)).write_text(
@@ -347,14 +365,160 @@ class Channel:
 
         self.state = IDLE
         if bad:
-            self.collector._emit("warn", "%s run_%04d 완료 — %s"
-                                 % (self.name, self.run_index, result.note))
+            self.collector._emit("warn", "%s run_%04d 완료 — %s%s"
+                                 % (self.name, self.run_index, result.note,
+                                    _quality(rssi, gaps, reboots)))
         else:
-            self.collector._emit("finished", "%s run_%04d 완료 — %s샘플 · %s"
+            self.collector._emit("finished", "%s run_%04d 완료 — %s샘플 · %s%s"
                                  % (self.name, self.run_index,
                                     "{:,}".format(w.written_samples),
-                                    writer_mod.human_bytes(size)))
+                                    writer_mod.human_bytes(size), _quality(rssi, gaps, reboots)))
         return result
+
+
+def _quality(rssi, gaps, reboots):
+    """수집 결과 문구 끝에 붙이는 연결 품질 — 신호 평균(최저), 끊김·재부팅이 있으면 그 횟수."""
+    out = ""
+    if rssi:
+        out += " · 신호 평균 %.0f dBm (최저 %d)" % (rssi["avg"], rssi["min"])
+    if gaps:
+        out += " · 끊김 %d회" % gaps
+    if reboots:
+        out += " · 센서 재부팅 %d회" % reboots
+    return out
+
+
+class DailyLog:
+    """모든 로그 줄을 <저장 폴더>/logs/YYYY-MM-DD.log 에 덧붙인다.
+
+    화면 로그는 창을 닫으면 사라진다. 현장에서 문제가 생겼을 때 이 파일 하나만
+    받으면 끊김·재부팅·신호 세기의 시간 순서를 그대로 볼 수 있게 한다.
+    줄마다 열고 닫는다 — 양이 적고, 전원이 갑자기 꺼져도 앞 줄은 남는다.
+    """
+
+    def __init__(self, collector):
+        self.collector = collector
+        self.error = None
+        self._lock = threading.Lock()
+
+    @property
+    def path(self):
+        return (Path(self.collector.out_dir) / "logs"
+                / (datetime.now().strftime("%Y-%m-%d") + ".log"))
+
+    def write(self, kind, msg):
+        line = "%s  [%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), kind, msg)
+        with self._lock:
+            try:
+                p = self.path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with open(p, "a", encoding="utf-8") as f:
+                    f.write(line)
+                self.error = None
+            except Exception as e:      # 로그 때문에 수집이 멈추면 안 된다
+                self.error = str(e)
+
+
+RSSI_WEAK = -70        # 이보다 약하면 '신호 약함'
+RSSI_RECOVER = -67     # 약함 뒤에는 이보다 강해져야 '회복' (경계에서 로그가 반복되지 않게)
+SUMMARY_S = 300        # 주기 요약 간격(초)
+
+
+class LinkWatch(threading.Thread):
+    """센서별 연결 상태를 0.5초마다 살펴 바뀐 것만 로그로 남긴다 (GUI·글자 화면 공용).
+
+    수신 시작/끊김/재개(끊긴 시간), 센서 재부팅, IP 변경, 신호 약함/회복,
+    SUMMARY_S 마다 상태 요약. 숫자는 수신 스레드(sensor_link._account)가 세고
+    여기서는 비교만 한다.
+    """
+
+    def __init__(self, collector):
+        super().__init__(name="linkwatch", daemon=True)
+        self.c = collector
+        self.stop_evt = threading.Event()
+        self.state = {}             # 이름 → 상태 dict
+        self.next_summary = time.monotonic() + SUMMARY_S
+
+    def run(self):
+        while not self.stop_evt.wait(0.5):
+            try:
+                self.check()
+            except Exception as e:  # 감시가 죽어도 수집은 계속돼야 한다
+                self.c._emit("error", "연결 감시 오류: %s" % e)
+
+    def _new_state(self, ch):
+        st = ch.link.stats
+        return {"ch": ch, "rx": False, "ever": False, "reboots": st.reboots,
+                "peer": None, "weak": False, "min": None, "max": None,
+                "lost": st.lost, "drops": st.queue_drops}
+
+    def check(self):
+        emit = self.c._emit
+        chans = dict(self.c.channels)
+        for name in list(self.state):
+            if name not in chans:
+                del self.state[name]
+        for name, ch in sorted(chans.items()):
+            s = self.state.get(name)
+            if s is None or s["ch"] is not ch:      # 새로 열린 채널 — 조용히 기준만 잡는다
+                s = self.state[name] = self._new_state(ch)
+            st = ch.link.stats
+            rx = ch.receiving
+            sig = (" · 신호 %d dBm" % st.rssi) if st.rssi is not None else ""
+
+            if st.reboots > s["reboots"]:
+                emit("warn", "센서 %s 재부팅 감지 (전원 재투입 또는 리셋) — 누적 %d회"
+                     % (name, st.reboots))
+            s["reboots"] = st.reboots
+
+            if rx and not s["rx"]:
+                if not s["ever"]:
+                    target = RATE_HZ.get(st.rate_step)
+                    emit("info", "센서 %s 데이터 수신 시작 — %s%s%s"
+                         % (name, getattr(ch.link, "peer", None) or ch.port,
+                            (" · %s Hz" % "{:,}".format(target)) if target else "", sig))
+                else:
+                    emit("info", "센서 %s 데이터 재개 — %.1f초 끊김%s"
+                         % (name, st.last_gap_s, sig))
+                s["ever"] = True
+            elif not rx and s["rx"]:
+                emit("warn", "센서 %s 데이터 끊김%s"
+                     % (name, (" — 마지막 신호 %d dBm" % st.rssi) if st.rssi is not None else ""))
+            s["rx"] = rx
+
+            peer = getattr(ch.link, "peer", None)
+            if peer and s["peer"] and peer != s["peer"]:
+                emit("info", "센서 %s IP 바뀜 %s → %s" % (name, s["peer"], peer))
+            if peer:
+                s["peer"] = peer
+
+            if rx and st.rssi is not None:
+                r = st.rssi
+                s["min"] = r if s["min"] is None else min(s["min"], r)
+                s["max"] = r if s["max"] is None else max(s["max"], r)
+                if not s["weak"] and r < RSSI_WEAK:
+                    s["weak"] = True
+                    emit("warn", "센서 %s 신호 약함 %d dBm ▲ — 공유기(AP)를 센서 가까이로"
+                         % (name, r))
+                elif s["weak"] and r > RSSI_RECOVER:
+                    s["weak"] = False
+                    emit("info", "센서 %s 신호 회복 %d dBm" % (name, r))
+
+        if time.monotonic() >= self.next_summary:
+            self.next_summary = time.monotonic() + SUMMARY_S
+            for name, s in sorted(self.state.items()):
+                ch = s["ch"]
+                st = ch.link.stats
+                if not ch.receiving:
+                    line = "데이터 없음"
+                else:
+                    line = "%s Hz" % "{:,}".format(int(st.hz))
+                    if st.rssi is not None:
+                        line += " · 신호 %d dBm (최저 %d / 최고 %d)" % (st.rssi, s["min"], s["max"])
+                line += " · 유실 %d · 드롭 %d" % (st.lost - s["lost"], st.queue_drops - s["drops"])
+                emit("info", "[상태] 센서 %s  %s" % (name, line))
+                s["min"] = s["max"] = None
+                s["lost"], s["drops"] = st.lost, st.queue_drops
 
 
 # ===================== 수집기 =====================
@@ -375,6 +539,8 @@ class Collector:
         self.history = []           # 최근 RunResult (새 것이 앞)
         self._on_event = None
         self._hist_lock = threading.Lock()
+        self.daily_log = DailyLog(self)
+        self.watch = None           # LinkWatch — open() 에서 시작
 
     # ---------- 이벤트 ----------
     def set_event_handler(self, fn):
@@ -385,7 +551,12 @@ class Collector:
         """
         self._on_event = fn
 
+    def file_log(self, kind, msg):
+        """로그 파일에만 남긴다 — 화면이 직접 쓰는 줄(설정 변경 등)용."""
+        self.daily_log.write(kind, msg)
+
     def _emit(self, kind, msg):
+        self.daily_log.write(kind, msg)
         if self._on_event:
             try:
                 self._on_event(kind, msg)
@@ -430,6 +601,10 @@ class Collector:
         # WiFi 센서는 USB 매핑이 없어도 되므로 '연결 안 됨' 목록에서 뺀다
         res.missing = [n for n in res.missing if n not in wifi]
 
+        if self.watch is None or not self.watch.is_alive():
+            self.watch = LinkWatch(self)
+            self.watch.start()
+
         # 두 상황을 구분해 알린다.
         #
         #  · 일부만 연결 — **정상 운영이다.** 센서 1대만 꽂고 쓰는 경우가 실제로
@@ -447,6 +622,11 @@ class Collector:
         return res
 
     def close(self):
+        # 감시를 먼저 멈춘다 — 채널을 닫는 순간을 '데이터 끊김' 으로 잘못 남기지 않게
+        if self.watch is not None:
+            self.watch.stop_evt.set()
+            self.watch.join(timeout=2)
+            self.watch = None
         for ch in self.channels.values():
             ch.close()
         self.channels.clear()

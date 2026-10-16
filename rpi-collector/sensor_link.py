@@ -49,7 +49,9 @@ class LinkStats:
 
     __slots__ = ("packets", "samples", "lost", "queue_drops", "resync_bytes",
                  "read_errors", "last_seen", "rate_step", "full_scale_g",
-                 "version", "hz", "mg", "connected", "rssi")
+                 "version", "hz", "mg", "connected", "rssi",
+                 "gaps", "last_gap_s", "reboots",
+                 "rssi_n", "rssi_sum", "rssi_min", "rssi_max")
 
     def __init__(self):
         self.packets = 0
@@ -66,12 +68,53 @@ class LinkStats:
         self.mg = (0.0, 0.0, 0.0)  # 최근 샘플 (mg) — 1g 확인용
         self.connected = False
         self.rssi = None          # 센서가 받는 AP 신호 세기(dBm) — 펌웨어 0.0.14+ WiFi 만, 없으면 None
+        # 연결 품질 기록 (링크를 연 뒤 누적. 수집 1회분은 Channel 이 시작 시점 값을 빼서 쓴다)
+        self.gaps = 0             # GAP_S 넘게 데이터가 끊겼다가 다시 들어온 횟수
+        self.last_gap_s = 0.0     # 마지막 끊김 길이(초) — 마지막 패킷 ~ 다음 첫 패킷
+        self.reboots = 0          # 센서 재부팅 감지 횟수 (seq 가 처음부터 다시 시작)
+        self.rssi_n = 0           # 신호 세기 통계 (패킷마다, 수집 시작 때 Channel.start 가 초기화)
+        self.rssi_sum = 0
+        self.rssi_min = None
+        self.rssi_max = None
 
     @property
     def loss_pct(self):
         # lost 는 패킷 단위, samples 는 샘플 단위라 패킷 수로 맞춰 비교한다.
         total = self.packets + self.lost
         return (100.0 * self.lost / total) if total else 0.0
+
+
+GAP_S = 3.0   # 이보다 오래 데이터가 없으면 '끊김' (Channel.receiving 과 같은 기준)
+
+
+def _account(st, seqt, hdr):
+    """패킷 하나를 받았을 때의 통계 갱신 — USB·UDP 수신 루프 공용.
+
+    끊김·재부팅·신호 세기도 여기서 센다. 화면이 아니라 수신 스레드에서 세므로
+    GUI·글자 화면 어느 쪽으로 돌든, 화면 갱신이 늦어도 놓치지 않는다.
+    """
+    now = time.monotonic()
+    if st.last_seen and now - st.last_seen > GAP_S:
+        st.gaps += 1
+        st.last_gap_s = now - st.last_seen
+    # 센서가 재부팅하면 seq 가 0 부터 다시 시작한다 (32비트 랩어라운드는 현실적으로 없음)
+    if seqt.last is not None and hdr.seq + 10 < seqt.last:
+        st.reboots += 1
+    seqt.update(hdr.seq)
+    st.lost = seqt.lost
+    st.packets += 1
+    st.samples += hdr.count
+    st.rate_step = hdr.rate_step
+    st.full_scale_g = hdr.full_scale_g
+    st.version = hdr.version
+    st.rssi = hdr.rssi_dbm
+    if hdr.rssi_dbm is not None:
+        r = hdr.rssi_dbm
+        st.rssi_n += 1
+        st.rssi_sum += r
+        st.rssi_min = r if st.rssi_min is None else min(st.rssi_min, r)
+        st.rssi_max = r if st.rssi_max is None else max(st.rssi_max, r)
+    st.last_seen = now
 
 
 class SensorLink:
@@ -218,15 +261,7 @@ class SensorLink:
                 del buf[:hdr.total_bytes]
                 last_mg = _tail_mg(payload, hdr.sensitivity)
 
-                seqt.update(hdr.seq)
-                st.lost = seqt.lost
-                st.packets += 1
-                st.samples += hdr.count
-                st.rate_step = hdr.rate_step
-                st.full_scale_g = hdr.full_scale_g
-                st.version = hdr.version
-                st.rssi = hdr.rssi_dbm
-                st.last_seen = time.monotonic()
+                _account(st, seqt, hdr)
                 win_samples += hdr.count
 
                 if self.recording:
@@ -358,15 +393,7 @@ class UdpLink:
                     self.peer = addr[0]
                     payload = bytes(data[hdr.size:hdr.total_bytes])
                     last_mg = _tail_mg(payload, hdr.sensitivity)
-                    seqt.update(hdr.seq)
-                    st.lost = seqt.lost
-                    st.packets += 1
-                    st.samples += hdr.count
-                    st.rate_step = hdr.rate_step
-                    st.full_scale_g = hdr.full_scale_g
-                    st.version = hdr.version
-                    st.rssi = hdr.rssi_dbm
-                    st.last_seen = time.monotonic()
+                    _account(st, seqt, hdr)
                     win_samples += hdr.count
                     if self.recording:
                         try:
