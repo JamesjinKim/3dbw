@@ -82,7 +82,13 @@ typedef struct {
     uint8_t  transport;                            /**< 0=UDP, 1=TCP, 2=USB시리얼 */
     uint8_t  read_mode;                            /**< 0=폴링(자동), 1=인터럽트 */
     uint8_t  full_scale_g;                         /**< 측정 범위 2/4/8/16 (g) */
+    uint8_t  net_mode;                             /**< 연결 방식 0=클라이언트(센서가 server_ip 로 보냄),
+                                                    *   1=서버(server_port 에서 대기, 구독한 수집기에게 보냄) */
 } config_stream_t;
+
+#define CONFIG_NET_MODE_CLIENT  0
+#define CONFIG_NET_MODE_SERVER  1
+#define CONFIG_MGR_NAME_MAX_LEN 31
 
 /**
  * @brief 스트리밍 설정이 저장되어 있는지 확인
@@ -103,6 +109,12 @@ esp_err_t config_manager_save_stream(const config_stream_t *cfg);
  * @return ESP_OK 성공, ESP_ERR_NVS_NOT_FOUND 없음, 그 외 NVS 오류
  */
 esp_err_t config_manager_load_stream(config_stream_t *cfg);
+
+/**
+ * @brief 센서 이름 (NVS "dev_name", 설정툴이 넣는다 — 수집기 찾기 응답에 쓴다)
+ * @return 이름이 있으면 true (out 에 복사), 없으면 false (out 은 빈 문자열)
+ */
+bool config_manager_get_dev_name(char *out, size_t len);
 
 /* ===================== 상태 LED ===================== */
 

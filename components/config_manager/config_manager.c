@@ -25,6 +25,9 @@ static const char *TAG = "CONFIG_MGR";
 /* 상태 LED 사용 여부 — 없으면 소등 (암실 현장 기본) */
 #define NVS_KEY_LED      "led_on"
 #define NVS_KEY_WIFI_RETRY "wifi_retry"
+/* 연결 방식 0=클라이언트 1=서버 — 없으면 클라이언트 (기존 장치 그대로) */
+#define NVS_KEY_NET_MODE "net_mode"
+#define NVS_KEY_DEV_NAME "dev_name"
 
 esp_err_t config_manager_init(void)
 {
@@ -140,15 +143,18 @@ bool config_manager_has_stream(void)
     }
     /* 시리얼(USB 직결) 모드는 서버 IP를 쓰지 않으므로 IP 유무로 판단하면 안 된다.
      * PC 툴이 빈 IP를 기록하면 1바이트(NUL)로 저장되어 설정이 없다고 오판한다. */
-    uint8_t transport = 0;
+    uint8_t transport = 0, net_mode = 0;
     bool serial = (nvs_get_u8(h, NVS_KEY_TRANSP, &transport) == ESP_OK && transport == 2);
+    /* 서버 모드도 수신 IP 를 쓰지 않는다 (수집기가 구독해 올 때 주소를 안다) */
+    bool server = (nvs_get_u8(h, NVS_KEY_NET_MODE, &net_mode) == ESP_OK
+                   && net_mode == CONFIG_NET_MODE_SERVER);
 
     size_t len = 0;
     esp_err_t ret = nvs_get_str(h, NVS_KEY_SRV_IP, NULL, &len);
     nvs_close(h);
 
-    if (serial) {
-        return true;  // 시리얼 모드는 IP와 무관하게 설정됨
+    if (serial || server) {
+        return true;  // 시리얼·서버 모드는 IP와 무관하게 설정됨
     }
     return (ret == ESP_OK && len > 1);  // WiFi 모드/구형 디바이스: IP 문자열이 있어야 설정됨
 }
@@ -161,7 +167,7 @@ esp_err_t config_manager_save_stream(const config_stream_t *cfg)
     }
     /* 시리얼(USB 직결, transport==2) 모드는 서버 IP가 없는 것이 정상이다.
      * has_stream 판정과 같은 규칙을 써서, 빈 IP를 거부하지 않는다. */
-    if ((cfg->transport != 2 && strlen(cfg->server_ip) == 0) ||
+    if ((cfg->transport != 2 && cfg->net_mode != CONFIG_NET_MODE_SERVER && strlen(cfg->server_ip) == 0) ||
         strlen(cfg->server_ip) > CONFIG_MGR_IP_MAX_LEN) {
         ESP_LOGE(TAG, "잘못된 스트리밍 설정 (server_ip)");
         return ESP_ERR_INVALID_ARG;
@@ -183,6 +189,7 @@ esp_err_t config_manager_save_stream(const config_stream_t *cfg)
     if (ret == ESP_OK) ret = nvs_set_u8(h, NVS_KEY_TRANSP, cfg->transport);
     if (ret == ESP_OK) ret = nvs_set_u8(h, NVS_KEY_READMODE, cfg->read_mode);
     if (ret == ESP_OK) ret = nvs_set_u8(h, NVS_KEY_FULLSCALE, cfg->full_scale_g);
+    if (ret == ESP_OK) ret = nvs_set_u8(h, NVS_KEY_NET_MODE, cfg->net_mode);
     if (ret == ESP_OK) ret = nvs_commit(h);
     nvs_close(h);
 
@@ -208,11 +215,18 @@ esp_err_t config_manager_load_stream(config_stream_t *cfg)
         return ESP_ERR_NVS_NOT_FOUND;
     }
 
+    if (nvs_get_u8(h, NVS_KEY_NET_MODE, &cfg->net_mode) != ESP_OK
+        || cfg->net_mode > CONFIG_NET_MODE_SERVER) {
+        cfg->net_mode = CONFIG_NET_MODE_CLIENT;  // 키가 없는 기존 장치는 클라이언트
+    }
     size_t ip_len = sizeof(cfg->server_ip);
     ret = nvs_get_str(h, NVS_KEY_SRV_IP, cfg->server_ip, &ip_len);
     if (ret != ESP_OK) {
-        nvs_close(h);
-        return ret;
+        if (cfg->net_mode != CONFIG_NET_MODE_SERVER) {
+            nvs_close(h);
+            return ret;
+        }
+        cfg->server_ip[0] = '\0';               // 서버 모드는 수신 IP 가 없어도 된다
     }
     /* 나머지 값은 없으면 기본값 적용 */
     if (nvs_get_u16(h, NVS_KEY_SRV_PORT, &cfg->server_port) != ESP_OK) {
@@ -234,10 +248,29 @@ esp_err_t config_manager_load_stream(config_stream_t *cfg)
     }
     nvs_close(h);
 
+    /* 이 줄의 형식은 설정툴이 정규식으로 읽는다 — 바꾸지 말 것. 연결 방식은 따로 찍는다. */
     ESP_LOGI(TAG, "스트리밍 설정 로드 (서버 %s:%u, rate=%u, transport=%u, fs=±%ug)",
-             cfg->server_ip, cfg->server_port, cfg->rate_step,
+             cfg->server_ip[0] ? cfg->server_ip : "-", cfg->server_port, cfg->rate_step,
              cfg->transport, cfg->full_scale_g);
+    ESP_LOGI(TAG, "연결 방식 로드 (net_mode=%u: %s)", cfg->net_mode,
+             cfg->net_mode == CONFIG_NET_MODE_SERVER ? "서버 — 수집기 구독 대기" : "클라이언트 — 센서가 보냄");
     return ESP_OK;
+}
+
+bool config_manager_get_dev_name(char *out, size_t len)
+{
+    if (!out || len == 0) return false;
+    out[0] = '\0';
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
+    size_t n = len;
+    esp_err_t ret = nvs_get_str(h, NVS_KEY_DEV_NAME, out, &n);
+    nvs_close(h);
+    if (ret != ESP_OK) {
+        out[0] = '\0';
+        return false;
+    }
+    return out[0] != '\0';
 }
 
 /* ===================== 상태 LED ===================== */

@@ -17,6 +17,8 @@
 #include <stdbool.h>
 #include "iis3dwb.h"
 
+struct sockaddr_in;   /* lwip — 선언만 (sensor_streamer_set_dest) */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -44,6 +46,9 @@ typedef struct {
     stream_transport_type_t transport; /**< 전송 프로토콜 */
     uint8_t read_mode;          /**< 0=폴링(자동), 1=인터럽트 (FIFO 모드에서만 적용) */
     uint8_t full_scale_g;       /**< 측정 범위 2/4/8/16 (g) — 패킷 헤더에 실어 보냄 */
+    bool wait_subscriber;       /**< 서버 모드: 목적지 없이 시작한다 (server_ip 불필요).
+                                 *   센서는 계속 돌고, 수집기가 구독해 sensor_streamer_set_dest()
+                                 *   로 목적지를 정해 준 동안에만 패킷을 보낸다. */
 } sensor_streamer_config_t;
 
 /**
@@ -55,6 +60,8 @@ typedef struct {
     uint32_t dropped;        /**< 링버퍼 오버런으로 버린 샘플 수 */
     uint32_t send_errors;    /**< 전송 실패 횟수 */
     uint32_t int_count;      /**< FIFO watermark INT 발생 횟수 (인터럽트 모드 진단) */
+    uint32_t packets_built;  /**< 조립한 패킷 수 (목적지가 없어 보내지 않은 것 포함) —
+                              *   서버 모드 대기 중에도 센서가 살아 있는지 판단할 때 쓴다 */
     uint32_t fifo_overrun;   /**< 센서 FIFO 오버런 감지 횟수.
                               *
                               * FIFO 는 Continuous 모드라 가득 차면 오래된 샘플을
@@ -80,6 +87,24 @@ esp_err_t sensor_streamer_start(const sensor_streamer_config_t *cfg);
  * @brief 스트리밍 정지 (태스크 종료, 소켓 닫기)
  */
 void sensor_streamer_stop(void);
+
+/**
+ * @brief 전송 목적지 지정 (서버 모드 구독 시작). 다음 패킷부터 이 주소로 보낸다.
+ *
+ * 세션마다 패킷 번호(seq)를 0 부터 다시 센다 — 수신 측이 세션 경계를 알 수 있게.
+ * @param addr  수집기 주소 (sin_family=AF_INET, sin_addr, sin_port 설정됨)
+ */
+esp_err_t sensor_streamer_set_dest(const struct sockaddr_in *addr);
+
+/**
+ * @brief 전송 목적지 해제 (서버 모드 구독 종료). 센서는 계속 돌고 패킷은 버린다.
+ */
+void sensor_streamer_clear_dest(void);
+
+/**
+ * @brief 지금 패킷을 보내는 목적지가 있는가 (클라이언트 모드는 항상 true)
+ */
+bool sensor_streamer_has_dest(void);
 
 /**
  * @brief 현재 통계 조회

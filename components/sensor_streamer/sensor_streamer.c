@@ -111,7 +111,13 @@ static struct {
                                   * 남의 드라이버를 제거하면 명령 수신이 끊긴다. */
     bool log_silenced;           /* 로그를 껐는가 (드라이버 소유권과 무관하게 복원 판단) */
     esp_log_level_t saved_log;   /* 스트리밍 전 로그 레벨 (복원용) */
+    /* 목적지 (서버 모드에서는 구독 중에만 있다). s_dest_mux 로 보호 */
+    bool has_dest;
+    bool seq_reset;              /* 새 구독 → tx_task 가 다음 패킷부터 seq 를 0 으로 */
 } s = {0};
+
+/* 목적지 교체는 링크 태스크, 사용은 전송 태스크 — 짧은 임계구역으로 묶는다 */
+static portMUX_TYPE s_dest_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* FIFO watermark ISR: 세마포어 give + 해당 핀 INT 일시 비활성화.
  * (watermark INT는 레벨 신호 — 쌓인 동안 HIGH 유지라 재진입 폭주 방지.
@@ -502,10 +508,14 @@ static int tx_send(const uint8_t *packet, size_t len)
 
     /* UDP: ENOMEM(lwip TX 버퍼 일시 부족) 시 양보하며 재시도.
      * INT 모드는 버스트로 몰려 순간 버퍼 고갈이 잦음 → 최대 8회 재시도. */
+    struct sockaddr_in dest;
+    taskENTER_CRITICAL(&s_dest_mux);
+    dest = s.dest;
+    taskEXIT_CRITICAL(&s_dest_mux);
     int sent = -1;
     for (int attempt = 0; attempt < 8; attempt++) {
         sent = sendto(s.sock, packet, len, 0,
-                      (struct sockaddr *)&s.dest, sizeof(s.dest));
+                      (struct sockaddr *)&dest, sizeof(dest));
         if (sent >= 0) break;
         if (errno != ENOMEM) break;   /* 다른 오류는 재시도 무의미 */
         vTaskDelay(1);                 /* 버퍼 회복 대기 */
@@ -522,6 +532,8 @@ static void tx_task(void *arg)
         /* 시리얼 모드는 server_ip 가 없을 수 있다(NULL) → 참조하지 않는다.
          * (이 시점에는 로그가 이미 꺼져 있어 실제로 출력되지는 않는다.) */
         ESP_LOGI(TAG, "전송 태스크 시작 (USB 직결)");
+    } else if (s.cfg.wait_subscriber) {
+        ESP_LOGI(TAG, "전송 태스크 시작 (서버 모드 — 구독한 수집기에게만 보냄)");
     } else {
         ESP_LOGI(TAG, "전송 태스크 시작 (서버 %s:%u)",
                  s.cfg.server_ip, s.cfg.server_port);
@@ -546,6 +558,18 @@ static void tx_task(void *arg)
 
         /* 패킷이 가득 찼으면 전송 */
         if (collected >= STREAM_SAMPLES_PER_PACKET) {
+            s.stats.packets_built++;
+            bool send_now, reset;
+            taskENTER_CRITICAL(&s_dest_mux);
+            send_now = s.has_dest;
+            reset = s.seq_reset;
+            s.seq_reset = false;
+            taskEXIT_CRITICAL(&s_dest_mux);
+            if (reset) s.seq = 0;
+            if (!send_now) {             /* 서버 모드 대기: 구독자가 없으면 버린다 */
+                collected = 0;
+                continue;
+            }
             stream_header_t *h = (stream_header_t *)packet;
             h->magic = STREAM_MAGIC;
             h->version = STREAM_PROTO_VER;
@@ -578,8 +602,8 @@ esp_err_t sensor_streamer_start(const sensor_streamer_config_t *cfg)
     if (!cfg || !cfg->sensor) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* 시리얼(USB 직결)은 서버가 없으므로 server_ip 가 필요 없다. */
-    if (cfg->transport != STREAM_TRANSPORT_SERIAL && !cfg->server_ip) {
+    /* 시리얼(USB 직결)·서버 모드는 목적지를 미리 정하지 않는다. */
+    if (cfg->transport != STREAM_TRANSPORT_SERIAL && !cfg->wait_subscriber && !cfg->server_ip) {
         return ESP_ERR_INVALID_ARG;
     }
     if (s.running) {
@@ -703,13 +727,21 @@ esp_err_t sensor_streamer_start(const sensor_streamer_config_t *cfg)
         }
         memset(&s.dest, 0, sizeof(s.dest));
         s.dest.sin_family = AF_INET;
-        s.dest.sin_port = htons(cfg->server_port);
-        if (inet_aton(cfg->server_ip, &s.dest.sin_addr) == 0) {
-            ESP_LOGE(TAG, "잘못된 서버 IP: %s", cfg->server_ip);
-            close(s.sock);
-            s.sock = -1;
-            return ESP_ERR_INVALID_ARG;
+        if (cfg->wait_subscriber) {
+            s.has_dest = false;          /* 구독이 들어오면 sensor_streamer_set_dest() */
+        } else {
+            s.dest.sin_port = htons(cfg->server_port);
+            if (inet_aton(cfg->server_ip, &s.dest.sin_addr) == 0) {
+                ESP_LOGE(TAG, "잘못된 서버 IP: %s", cfg->server_ip);
+                close(s.sock);
+                s.sock = -1;
+                return ESP_ERR_INVALID_ARG;
+            }
+            s.has_dest = true;
         }
+    }
+    if (cfg->transport == STREAM_TRANSPORT_SERIAL) {
+        s.has_dest = true;               /* USB 직결은 늘 보낸다 */
     }
 
     /* 링버퍼 (바이트 단위, NO_SPLIT로 샘플 경계 유지) */
@@ -745,6 +777,12 @@ esp_err_t sensor_streamer_start(const sensor_streamer_config_t *cfg)
     if (s.cfg.transport == STREAM_TRANSPORT_SERIAL) {
         /* 시리얼 모드의 시작 확인 문구는 위에서 로그 차단 전에 이미 내보냈다.
          * 여기서 다시 찍어도 로그가 꺼져 있어 나가지 않는다. */
+    } else if (cfg->wait_subscriber) {
+        /* ★ 설정툴이 읽는 서버 모드 성공 문구 ("스트리밍 시작 → " 과 구분) */
+        ESP_LOGI(TAG, "서버 모드 대기 시작 → 수집기 구독 대기 (%lu Hz, %s, ±%ug)",
+                 sensor_streamer_rate_hz(cfg->rate_step),
+                 cfg->rate_step == 0 ? "폴링" : "FIFO",
+                 cfg->full_scale_g);
     } else {
         ESP_LOGI(TAG, "스트리밍 시작 → %s:%u (%lu Hz, %s, ±%ug)",
                  cfg->server_ip, cfg->server_port,
@@ -797,6 +835,32 @@ void sensor_streamer_stop(void)
         s.ringbuf = NULL;
     }
     ESP_LOGI(TAG, "스트리밍 정지");
+}
+
+esp_err_t sensor_streamer_set_dest(const struct sockaddr_in *addr)
+{
+    if (!addr || !s.running || s.cfg.transport == STREAM_TRANSPORT_SERIAL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    taskENTER_CRITICAL(&s_dest_mux);
+    s.dest = *addr;
+    s.dest.sin_family = AF_INET;
+    s.has_dest = true;
+    s.seq_reset = true;
+    taskEXIT_CRITICAL(&s_dest_mux);
+    return ESP_OK;
+}
+
+void sensor_streamer_clear_dest(void)
+{
+    taskENTER_CRITICAL(&s_dest_mux);
+    s.has_dest = false;
+    taskEXIT_CRITICAL(&s_dest_mux);
+}
+
+bool sensor_streamer_has_dest(void)
+{
+    return s.running && s.has_dest;
 }
 
 void sensor_streamer_get_stats(sensor_streamer_stats_t *out)
