@@ -102,6 +102,11 @@ esp_err_t sensor_streamer_set_dest(const struct sockaddr_in *addr);
 void sensor_streamer_clear_dest(void);
 
 /**
+ * @brief 패킷 헤더에 실을 WiFi 신호 세기 (dBm). 0 = 모름. stream_link 가 1초마다 넣는다
+ */
+void sensor_streamer_set_rssi(int8_t rssi_dbm);
+
+/**
  * @brief 지금 패킷을 보내는 목적지가 있는가 (클라이언트 모드는 항상 true)
  */
 bool sensor_streamer_has_dest(void);
