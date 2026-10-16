@@ -21,6 +21,7 @@
 #include "config_manager.h"
 #include "serial_protocol.h"
 #include "sensor_streamer.h"
+#include "stream_link.h"
 #include "iis3dwb.h"
 #include "sdkconfig.h"
 
@@ -48,8 +49,10 @@ static bool iis3dwb_initialized = false;
 //   이상 FAULT: WiFi 실패/끊김, 센서 초기화 실패, 읽기 오류 반복, 3초 데이터 정지,
 //               스트리밍 전송 오류 중 하나라도
 //               → 노랑 0.25초 빠른 깜빡임
+//   대기 IDLE : 서버 모드 — WiFi·센서 정상, 수집기 구독을 기다리는 중 (보낼 곳이 없음)
+//               → 초록 2초마다 짧게 한 번 깜빡
 // ============================================================================
-typedef enum { LED_STATE_BOOT = 0, LED_STATE_OK, LED_STATE_FAULT } led_state_t;
+typedef enum { LED_STATE_BOOT = 0, LED_STATE_OK, LED_STATE_FAULT, LED_STATE_IDLE } led_state_t;
 
 #define LED_BRIGHT        120   // WS2812 밝기 (0~255)
 #define LED_DATA_STALE_MS 3000  // 이 시간 동안 새 데이터가 없으면 "정지"로 판정
@@ -66,6 +69,8 @@ static bool              s_streaming_mode = false;
 // "이상"으로 판정하면 정상 스트리밍 중에도 LED가 계속 노랑이 되어 고장으로 오인된다.
 // 이 플래그가 true 면 건강 판정에서 WiFi 항목을 아예 제외한다.
 static bool              s_serial_mode = false;
+// 서버 모드: 수집기가 구독하기 전에는 패킷을 보내지 않는 것이 정상이다 (데이터 정지로 보지 않는다)
+static bool              s_server_mode = false;
 static char              s_wifi_ssid[33] = "";      // 설정 중지 안내에 쓰는 접속 대상 이름
 
 #if CONFIG_STATUS_LED_WS2812
@@ -192,12 +197,16 @@ static void led_status_task(void *pv)
                 TickType_t now = xTaskGetTickCount();
                 bool wifi_ok = wifi_manager_is_connected();
                 bool data_ok, tx_error = false;
+                bool idle = false;
                 if (s_streaming_mode) {
                     sensor_streamer_stats_t s;
                     sensor_streamer_get_stats(&s);
-                    if (s.packets_sent != prev_packets) last_packet_tick = now;
+                    // 서버 모드 대기 중에는 보내지 않으므로, 조립한 패킷 수로 센서가 살아 있는지 본다
+                    idle = s_server_mode && !sensor_streamer_has_dest();
+                    uint32_t produced = idle ? s.packets_built : s.packets_sent;
+                    if (produced != prev_packets) last_packet_tick = now;
                     tx_error = (s.send_errors != prev_errors);
-                    prev_packets = s.packets_sent; prev_errors = s.send_errors;
+                    prev_packets = produced; prev_errors = s.send_errors;
                     data_ok = (now - last_packet_tick) < pdMS_TO_TICKS(LED_DATA_STALE_MS);
                 } else {
                     data_ok = (now - s_last_data_tick) < pdMS_TO_TICKS(LED_DATA_STALE_MS)
@@ -208,9 +217,11 @@ static void led_status_task(void *pv)
                 // 시리얼 모드는 WiFi를 쓰지 않으므로 WiFi 항목을 판정에서 제외한다.
                 bool wifi_fault = (!s_serial_mode && !wifi_ok);
                 bool fault = s_sensor_init_failed || wifi_fault || !data_ok || tx_error;
-                st = fault ? LED_STATE_FAULT : LED_STATE_OK;
+                st = fault ? LED_STATE_FAULT : (idle ? LED_STATE_IDLE : LED_STATE_OK);
                 if (st != prev) {
-                    if (st == LED_STATE_OK)
+                    if (st == LED_STATE_IDLE)
+                        ESP_LOGI(TAG, "LED 상태: 대기(초록 짧은 깜빡임) — 서버 모드, 수집기 구독 대기");
+                    else if (st == LED_STATE_OK)
                         ESP_LOGI(TAG, "LED 상태: 정상(초록 숨쉬기) — %s진동 데이터 정상",
                                  s_serial_mode ? "USB 직결 + " : "WiFi 연결 + ");
                     else if (s_serial_mode)
@@ -239,6 +250,9 @@ static void led_status_task(void *pv)
         }
         case LED_STATE_FAULT:
             if ((t_ms / LED_FAULT_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(255, 170, 0);
+            break;
+        case LED_STATE_IDLE:
+            if ((t_ms % 2000) < 150) led_rgb(0, 255, 0); else led_rgb(0, 0, 0);
             break;
         default:
             if ((t_ms / LED_WAIT_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(0, 0, 255);
@@ -618,6 +632,8 @@ void app_main(void)
         }
     }
     bool serial_mode = (has_stream && scfg.transport == 2);
+    // 서버 모드: 수집기가 구독해 올 때까지 대기 (USB 직결이면 의미 없음 — 무시)
+    bool server_mode = (has_stream && !serial_mode && scfg.net_mode == CONFIG_NET_MODE_SERVER);
 
     // ===== WiFi Initialization =====
     // NVS에 저장된 설정으로 연결. 설정 없으면 설정 대기 모드.
@@ -677,6 +693,7 @@ void app_main(void)
     // ===== LED 상태 감시 시작 (여기부터 파랑→초록/노랑으로 판정) =====
     s_streaming_mode = streaming_active;
     s_serial_mode = serial_mode;                 // WiFi 미연결을 이상으로 보지 않게
+    s_server_mode = server_mode;                 // 구독 전 무전송을 이상으로 보지 않게
     s_last_data_tick = xTaskGetTickCount();      // 판정 유예(첫 데이터 대기)
     s_monitor_start_tick = s_last_data_tick;
     s_led_monitor_started = true;
@@ -704,9 +721,33 @@ void app_main(void)
             .transport    = (stream_transport_type_t)scfg.transport,
             .read_mode    = scfg.read_mode,
             .full_scale_g = scfg.full_scale_g,
+            .wait_subscriber = server_mode,
         };
         esp_err_t sret = sensor_streamer_start(&st);
-        if (sret == ESP_OK) {
+        if (sret == ESP_OK && !serial_mode) {
+            // 센서 찾기 응답(두 모드) + 서버 모드 구독 처리
+            char name[CONFIG_MGR_NAME_MAX_LEN + 1];
+            config_manager_get_dev_name(name, sizeof(name));
+            stream_link_config_t lc = {
+                .server_mode  = server_mode,
+                .name         = name,
+                .port         = scfg.server_port,
+                .dest_ip      = scfg.server_ip,
+                .rate_step    = scfg.rate_step,
+                .full_scale_g = scfg.full_scale_g,
+            };
+            if (stream_link_start(&lc) != ESP_OK) {
+                ESP_LOGE(TAG, "연결 관리 시작 실패 — 대기 포트 %u", scfg.server_port);
+            }
+        }
+        if (sret == ESP_OK && server_mode) {
+            printf("\n");
+            printf(COLOR_BG_GREEN COLOR_WHITE "  📡 서버 모드 대기 중 — 수집기 구독을 기다립니다  " COLOR_RESET "\n");
+            printf(COLOR_GREEN "  ← 대기 포트 %u (%lu Hz) · 찾기 포트 %d" COLOR_RESET "\n",
+                   scfg.server_port, sensor_streamer_rate_hz(scfg.rate_step),
+                   STREAM_LINK_DISCOVERY_PORT);
+            printf("\n");
+        } else if (sret == ESP_OK) {
             /* 시리얼 모드에서는 printf 출력이 USB 패킷 스트림에 그대로 섞여
              * 앞쪽 패킷을 깨뜨린다(로그 레벨 NONE 은 printf 를 막지 못함).
              * 따라서 이 안내 배너는 WiFi 모드에서만 출력한다. */

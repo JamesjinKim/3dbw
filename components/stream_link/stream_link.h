@@ -1,0 +1,59 @@
+/**
+ * @file stream_link.h
+ * @brief 수집기와의 연결 관리 — 센서 찾기(브로드캐스트) 응답과 서버 모드 구독
+ *
+ * 두 연결 방식
+ *   · 클라이언트 모드: 센서가 설정된 수집기 주소로 계속 보낸다 (sensor_streamer 가 처리).
+ *                      이 모듈은 찾기 응답만 한다.
+ *   · 서버 모드      : 센서는 대기 포트에서 기다리고, 수집기가 SUB 를 보내면 그 주소로
+ *                      보낸다. 수집기는 KEEP 을 2초마다 보내고, 10초 동안 없거나 UNSUB 이
+ *                      오면 전송을 멈추고 다시 대기한다. 수집기는 한 번에 한 대.
+ *
+ * 메시지 (UDP, ASCII 한 줄, 앞머리 "WDAQ1 ")
+ *   찾기  (브로드캐스트 → 포트 STREAM_LINK_DISCOVERY_PORT, 두 모드 모두 응답)
+ *     → WDAQ1 DISCOVER
+ *     ← WDAQ1 HELLO {"mac":..,"name":..,"ip":..,"mode":"server"|"client","port":..,
+ *                     "dest":..,"fw":..,"rate_step":..,"fs":..,"busy":..,"proto":1}
+ *   구독  (서버 모드, 센서의 대기 포트로. 데이터는 이 요청을 보낸 주소·포트로 간다)
+ *     → WDAQ1 SUB              ← WDAQ1 OK <세션> <유지주기ms> <시간초과ms>
+ *                              ← WDAQ1 BUSY <사용 중인 수집기 IP>
+ *     → WDAQ1 KEEP <세션>      ← WDAQ1 OK <세션>  |  WDAQ1 GONE (세션 없음 → 다시 SUB)
+ *     → WDAQ1 UNSUB <세션>     ← WDAQ1 BYE
+ *
+ * 데이터 패킷은 클라이언트 모드와 똑같은 v2 형식이다. 세션마다 seq 는 0 부터 시작한다.
+ */
+#ifndef STREAM_LINK_H
+#define STREAM_LINK_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define STREAM_LINK_DISCOVERY_PORT 9000
+#define STREAM_LINK_KEEPALIVE_MS   2000
+#define STREAM_LINK_TIMEOUT_MS     10000
+
+typedef struct {
+    bool     server_mode;     /**< true=서버 모드 (구독 처리), false=클라이언트 (찾기 응답만) */
+    const char *name;         /**< 센서 이름 (NVS dev_name, 없으면 빈 문자열) */
+    uint16_t port;            /**< 서버: 대기 포트 / 클라이언트: 보내는 수집기 포트 */
+    const char *dest_ip;      /**< 클라이언트: 보내는 수집기 IP (찾기 응답용) */
+    uint8_t  rate_step;
+    uint8_t  full_scale_g;
+} stream_link_config_t;
+
+/** 링크 태스크 시작 (WiFi 연결 후, sensor_streamer_start() 다음에 부른다) */
+esp_err_t stream_link_start(const stream_link_config_t *cfg);
+
+/** 지금 구독 중인 수집기가 있는가 (서버 모드) */
+bool stream_link_has_subscriber(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* STREAM_LINK_H */
