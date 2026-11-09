@@ -22,7 +22,7 @@ static const char *TAG = "CONFIG_MGR";
 #define NVS_KEY_TRANSP   "transport"
 #define NVS_KEY_READMODE "read_mode"
 #define NVS_KEY_FULLSCALE "full_scale_g"
-/* 상태 LED 사용 여부 — 없으면 소등 (암실 현장 기본) */
+/* 상태 LED 사용 여부 — 없으면 켬 (SHT 공통 LED 규약, 2026-11-09). 암실 현장은 설정툴에서 0 으로 끈다 */
 #define NVS_KEY_LED      "led_on"
 #define NVS_KEY_WIFI_RETRY "wifi_retry"
 /* 연결 방식 0=클라이언트 1=서버 — 없으면 클라이언트 (기존 장치 그대로) */
@@ -277,10 +277,10 @@ bool config_manager_get_dev_name(char *out, size_t len)
 
 bool config_manager_led_enabled(void)
 {
-    uint8_t on = 0;
+    uint8_t on = 1;
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
-        if (nvs_get_u8(h, NVS_KEY_LED, &on) != ESP_OK) on = 0;
+        if (nvs_get_u8(h, NVS_KEY_LED, &on) != ESP_OK) on = 1;
         nvs_close(h);
     }
     return on != 0;

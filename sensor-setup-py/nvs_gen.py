@@ -158,7 +158,7 @@ def generate_full_nvs(namespace, ssid, password, srv_ip, srv_port,
       펌웨어는 키로 조회하므로 엔트리를 맨 뒤에 붙여도 동작에 영향이 없다.
 
     `led_on` (0/1):
-      상태 LED 사용 여부. 펌웨어는 키가 없거나 0 이면 LED 를 끈다(암실 현장 기본).
+      상태 LED 사용 여부. 펌웨어는 키가 없으면 켜고(기본, SHT 공통 LED 규약), 0 이면 끈다(암실 현장).
       None 이면 엔트리를 만들지 않는다 (full_scale_g 와 같은 이유).
     """
     if partition_size < PAGE_SIZE * 2:

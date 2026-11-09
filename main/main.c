@@ -41,21 +41,24 @@ static bool iis3dwb_initialized = false;
 //             LOW 에서 켜짐(공통 애노드). GPIO46 은 리셋 시 풀다운이라 부팅 직후 파랑.
 //   · WS2812: DevKitC 계열 RGB LED (GPIO48), led_strip 구동
 //
-// 상태 정의
-//   대기 BOOT : 전원은 들어왔지만 아직 "정상 동작" 판정 전 (부팅·초기화·WiFi 연결 시도)
-//               → 파랑 0.5초 깜빡임
-//   정상 OK   : WiFi 연결됨 + 진동 데이터가 실제로 흐르는 중
-//               → 초록 숨쉬기(2.5초 주기 페이드)
-//   이상 FAULT: WiFi 실패/끊김, 센서 초기화 실패, 읽기 오류 반복, 3초 데이터 정지,
-//               스트리밍 전송 오류 중 하나라도
-//               → 노랑 0.25초 빠른 깜빡임
-//   대기 IDLE : 서버 모드 — WiFi·센서 정상, 수집기 구독을 기다리는 중 (보낼 곳이 없음)
-//               → 초록 2초마다 짧게 한 번 깜빡
+// 상태 정의 — SHT 공통 LED 규약 (게이트웨이 설계 new-sht/SSD.md 3.7, 2026-11-09)
+//   초록이면 정상, 빨강이 빠르면 센서, 느리면 네트워크. 색을 못 가려도 리듬으로 구분된다.
+//   대기 BOOT      : 전원 ON, 아직 판정 전 (부팅·초기화·WiFi 연결 시도) → 파랑 0.5초 깜빡임
+//   연결 중         : 정상이던 네트워크가 끊긴 뒤 10초 동안           → 파랑 0.5초 깜빡임
+//   센서 이상       : 센서 초기화 실패, 읽기 오류 반복, 패킷 조립 3초 정지 → 빨강 0.25초 빠른 깜빡임
+//   네트워크 이상   : WiFi 실패/끊김, 전송 오류, 전송 3초 정지 (조립은 되는데 못 보냄)
+//                     → 빨강 1초 느린 깜빡임 (측정은 계속)
+//   대기 IDLE      : 서버 모드 — WiFi·센서 정상, 수집기 구독을 기다리는 중 → 초록 2초마다 짧게 한 번
+//   정상 OK        : 센서 정상 + 전송 정상                          → 초록 숨쉬기(2.5초 주기 페이드)
+// 이전 규칙(이상 = 노랑 빠른 깜빡임 하나)과 달리 센서와 네트워크를 나눴다. WiFi 가 끊기면 전송이 멈춰
+// "데이터 정지"로 보였는데, 이제 조립(packets_built)과 전송(packets_sent)을 따로 봐서 네트워크 이상으로 표시한다.
 // ============================================================================
-typedef enum { LED_STATE_BOOT = 0, LED_STATE_OK, LED_STATE_FAULT, LED_STATE_IDLE } led_state_t;
+typedef enum { LED_STATE_BOOT = 0, LED_STATE_OK, LED_STATE_SENSOR_FAULT, LED_STATE_IDLE, LED_STATE_NET_FAULT,
+               LED_STATE_CONNECTING } led_state_t;
 
 #define LED_BRIGHT        120   // WS2812 밝기 (0~255)
 #define LED_DATA_STALE_MS 3000  // 이 시간 동안 새 데이터가 없으면 "정지"로 판정
+#define LED_NET_GRACE_MS  10000 // 정상이던 네트워크가 끊긴 뒤 이 시간까지는 "연결 중"(파랑)
 
 static bool s_led_ready = false;
 static volatile led_state_t s_led_state = LED_STATE_BOOT;
@@ -66,7 +69,7 @@ static volatile bool     s_led_monitor_started = false;   // true 가 되면 OK/
 static volatile TickType_t s_monitor_start_tick = 0;      // 감시 시작 시각 (데이터 유예 계산용)
 static bool              s_streaming_mode = false;
 // USB 직결(시리얼) 모드에서는 WiFi를 의도적으로 띄우지 않는다. 이때 WiFi 미연결을
-// "이상"으로 판정하면 정상 스트리밍 중에도 LED가 계속 노랑이 되어 고장으로 오인된다.
+// "이상"으로 판정하면 정상 스트리밍 중에도 LED가 계속 빨강이 되어 고장으로 오인된다.
 // 이 플래그가 true 면 건강 판정에서 WiFi 항목을 아예 제외한다.
 static bool              s_serial_mode = false;
 // 서버 모드: 수집기가 구독하기 전에는 패킷을 보내지 않는 것이 정상이다 (데이터 정지로 보지 않는다)
@@ -170,23 +173,27 @@ static inline void led_report_data_ok(void)
 static inline void led_report_data_error(void) { s_sensor_err_streak++; }
 
 /**
- * LED 상태 태스크 — 20ms 마다 표시를 갱신하고, 0.5초마다 상태를 판정한다.
- *   BOOT : 파랑 0.5초 깜빡임            (찾는 중)
- *   OK   : 초록 숨쉬기(2.5초 주기 페이드) (차분하게 살아 있음)
- *   FAULT: 노랑 0.25초 빠른 깜빡임       (긴급)
- * 색을 못 가려도 리듬(숨쉬기 vs 빠른 깜빡임)으로 정상/이상이 구분된다.
+ * LED 상태 태스크 — 20ms 마다 표시를 갱신하고, 0.5초마다 상태를 판정한다 (SHT 공통 LED 규약).
+ *   BOOT/연결 중 : 파랑 0.5초 깜빡임
+ *   OK           : 초록 숨쉬기(2.5초 주기 페이드) — 펌웨어가 멈추면 숨쉬기도 멈춘다
+ *   IDLE         : 초록 2초마다 짧게 한 번 (서버 모드 구독 대기)
+ *   센서 이상     : 빨강 0.25초 빠른 깜빡임
+ *   네트워크 이상 : 빨강 1초 느린 깜빡임
  */
 #define LED_TICK_MS        20
 #define LED_BREATH_MS      2500   // 정상: 숨쉬기 한 주기
 #define LED_BREATH_MIN     12     // 숨쉬기 최저 밝기(0~255) — 완전히 꺼지지 않게
 #define LED_WAIT_BLINK_MS  500    // 대기: 깜빡 반주기
-#define LED_FAULT_BLINK_MS 250    // 이상: 깜빡 반주기
+#define LED_FAULT_BLINK_MS 250    // 센서 이상: 깜빡 반주기
+#define LED_NET_BLINK_MS   1000   // 네트워크 이상: 깜빡 반주기
 
 static void led_status_task(void *pv)
 {
     led_state_t prev = LED_STATE_BOOT;
-    uint32_t prev_packets = 0, prev_errors = 0;
-    TickType_t last_packet_tick = xTaskGetTickCount();
+    uint32_t prev_built = 0, prev_sent = 0, prev_errors = 0;
+    TickType_t last_built_tick = xTaskGetTickCount(), last_sent_tick = last_built_tick;
+    TickType_t last_net_ok_tick = 0;
+    bool ever_net_ok = false;
     uint32_t t_ms = 0;
 
     while (1) {
@@ -195,42 +202,62 @@ static void led_status_task(void *pv)
             led_state_t st = LED_STATE_BOOT;
             if (s_led_monitor_started) {
                 TickType_t now = xTaskGetTickCount();
+                const TickType_t stale = pdMS_TO_TICKS(LED_DATA_STALE_MS);
                 bool wifi_ok = wifi_manager_is_connected();
-                bool data_ok, tx_error = false;
+                bool sensor_ok, send_ok = true, tx_error = false;
                 bool idle = false;
                 if (s_streaming_mode) {
                     sensor_streamer_stats_t s;
                     sensor_streamer_get_stats(&s);
-                    // 서버 모드 대기 중에는 보내지 않으므로, 조립한 패킷 수로 센서가 살아 있는지 본다
+                    // 서버 모드 구독 전에는 보내지 않는 것이 정상이다
                     idle = s_server_mode && !sensor_streamer_has_dest();
-                    uint32_t produced = idle ? s.packets_built : s.packets_sent;
-                    if (produced != prev_packets) last_packet_tick = now;
+                    if (s.packets_built != prev_built) last_built_tick = now;   // 센서가 살아 있음
+                    if (s.packets_sent != prev_sent) last_sent_tick = now;      // 실제로 나가고 있음
                     tx_error = (s.send_errors != prev_errors);
-                    prev_packets = produced; prev_errors = s.send_errors;
-                    data_ok = (now - last_packet_tick) < pdMS_TO_TICKS(LED_DATA_STALE_MS);
+                    prev_built = s.packets_built; prev_sent = s.packets_sent; prev_errors = s.send_errors;
+                    sensor_ok = (now - last_built_tick) < stale;
+                    send_ok = idle || (now - last_sent_tick) < stale;
                 } else {
-                    data_ok = (now - s_last_data_tick) < pdMS_TO_TICKS(LED_DATA_STALE_MS)
-                              && s_sensor_err_streak < 3;
+                    sensor_ok = (now - s_last_data_tick) < stale && s_sensor_err_streak < 3;
                 }
                 // 감시 시작 직후 유예: 첫 데이터가 도착하기 전에는 데이터 부재를 이상으로 보지 않음
-                if ((now - s_monitor_start_tick) < pdMS_TO_TICKS(LED_DATA_STALE_MS)) data_ok = true;
+                if ((now - s_monitor_start_tick) < stale) { sensor_ok = true; send_ok = true; }
+                sensor_ok = sensor_ok && !s_sensor_init_failed;
                 // 시리얼 모드는 WiFi를 쓰지 않으므로 WiFi 항목을 판정에서 제외한다.
-                bool wifi_fault = (!s_serial_mode && !wifi_ok);
-                bool fault = s_sensor_init_failed || wifi_fault || !data_ok || tx_error;
-                st = fault ? LED_STATE_FAULT : (idle ? LED_STATE_IDLE : LED_STATE_OK);
+                bool net_ok = (s_serial_mode || wifi_ok) && send_ok && !tx_error;
+                if (net_ok) { ever_net_ok = true; last_net_ok_tick = now; }
+                if (!sensor_ok) {
+                    st = LED_STATE_SENSOR_FAULT;
+                } else if (!net_ok) {
+                    // 정상이던 연결이 끊긴 직후 10초는 "연결 중". 처음부터 연결이 안 됐으면(부팅 중 WiFi 시도는
+                    // 이미 BOOT 로 보여 줬다) 바로 네트워크 이상.
+                    bool grace = ever_net_ok && (now - last_net_ok_tick) < pdMS_TO_TICKS(LED_NET_GRACE_MS);
+                    st = grace ? LED_STATE_CONNECTING : LED_STATE_NET_FAULT;
+                } else {
+                    st = idle ? LED_STATE_IDLE : LED_STATE_OK;
+                }
                 if (st != prev) {
-                    if (st == LED_STATE_IDLE)
+                    switch (st) {
+                    case LED_STATE_IDLE:
                         ESP_LOGI(TAG, "LED 상태: 대기(초록 짧은 깜빡임) — 서버 모드, 수집기 구독 대기");
-                    else if (st == LED_STATE_OK)
+                        break;
+                    case LED_STATE_OK:
                         ESP_LOGI(TAG, "LED 상태: 정상(초록 숨쉬기) — %s진동 데이터 정상",
                                  s_serial_mode ? "USB 직결 + " : "WiFi 연결 + ");
-                    else if (s_serial_mode)
-                        // WiFi는 원인이 될 수 없으므로 아예 표시하지 않는다 (오진 방지).
-                        ESP_LOGW(TAG, "LED 상태: 이상(노랑 빠른 깜빡임) — 센서초기화실패=%d 데이터=%d 전송오류=%d (USB 직결 — WiFi 무관)",
-                                 s_sensor_init_failed, data_ok, tx_error);
-                    else
-                        ESP_LOGW(TAG, "LED 상태: 이상(노랑 빠른 깜빡임) — 센서초기화실패=%d WiFi=%d 데이터=%d 전송오류=%d",
-                                 s_sensor_init_failed, wifi_ok, data_ok, tx_error);
+                        break;
+                    case LED_STATE_CONNECTING:
+                        ESP_LOGW(TAG, "LED 상태: 연결 중(파랑 깜빡임) — 네트워크가 끊겨 다시 연결 중");
+                        break;
+                    case LED_STATE_NET_FAULT:
+                        ESP_LOGW(TAG, "LED 상태: 네트워크 이상(빨강 느린 깜빡임) — WiFi=%d 전송=%d 전송오류=%d%s",
+                                 s_serial_mode ? -1 : wifi_ok, send_ok, tx_error,
+                                 s_serial_mode ? " (USB 직결 — WiFi 무관)" : "");
+                        break;
+                    default:
+                        ESP_LOGW(TAG, "LED 상태: 센서 이상(빨강 빠른 깜빡임) — 센서초기화실패=%d 데이터=%d",
+                                 s_sensor_init_failed, sensor_ok);
+                        break;
+                    }
                 }
             }
             if (st != prev) { prev = st; t_ms = 0; }
@@ -248,8 +275,11 @@ static void led_status_task(void *pv)
             led_rgb(0, g, 0);
             break;
         }
-        case LED_STATE_FAULT:
-            if ((t_ms / LED_FAULT_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(255, 170, 0);
+        case LED_STATE_SENSOR_FAULT:
+            if ((t_ms / LED_FAULT_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(255, 0, 0);
+            break;
+        case LED_STATE_NET_FAULT:
+            if ((t_ms / LED_NET_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(255, 0, 0);
             break;
         case LED_STATE_IDLE:
             if ((t_ms % 2000) < 150) led_rgb(0, 255, 0); else led_rgb(0, 0, 0);
@@ -265,8 +295,8 @@ static void led_status_task(void *pv)
 
 /**
  * 상태 LED 초기화. 실패해도 앱은 계속.
- * enabled=false(기본, 암실 현장)면 핀만 잡아 소등 상태로 두고 자가진단·상태 표시를 하지 않는다.
- * 설정툴 'LED 사용' 을 체크한 센서만 자가진단 + 상태 태스크를 돌린다.
+ * enabled=false(설정툴 'LED 사용' 해제, 암실 현장)면 핀만 잡아 소등 상태로 두고 자가진단·상태 표시를 하지 않는다.
+ * 기본은 켬이다 (NVS 키가 없으면 켬 — SHT 공통 LED 규약, 2026-11-09).
  */
 static void led_init(bool enabled)
 {
@@ -443,7 +473,7 @@ static void iis3dwb_read_task(void *pvParameters)
             }
         } else {
             ESP_LOGE(TAG_SENSOR, "Failed to read acceleration data: %s", esp_err_to_name(ret));
-            led_report_data_error();     // 반복되면 LED 노랑(이상)
+            led_report_data_error();     // 반복되면 LED 빨강 빠른 깜빡임(센서 이상)
         }
 
         // Read temperature periodically (every 10 samples)
@@ -576,7 +606,7 @@ static void wifi_fail_halt(const char *phase)
     }
     s_last_data_tick = xTaskGetTickCount();
     s_monitor_start_tick = s_last_data_tick;
-    s_led_monitor_started = true;            // LED: WiFi 미연결 → 이상(노랑 빠른 깜빡임)
+    s_led_monitor_started = true;            // LED: WiFi 미연결 → 네트워크 이상(빨강 느린 깜빡임)
 
     printf("\n");
     printf(COLOR_BG_RED COLOR_WHITE "  ✗ WiFi 연결 실패 — 설정 중지  " COLOR_RESET "\n");
@@ -661,7 +691,7 @@ void app_main(void)
     ret = init_iis3dwb_sensor(has_stream ? scfg.full_scale_g : 4);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG_SENSOR, "Sensor init failed, continuing without sensor...");
-        s_sensor_init_failed = true;     // → LED 노랑(이상)
+        s_sensor_init_failed = true;     // → LED 빨강 빠른 깜빡임(센서 이상)
     } else {
         ESP_LOGI(TAG, "IIS3DWB sensor initialized successfully!");
     }
@@ -682,15 +712,15 @@ void app_main(void)
     } else if (iis3dwb_initialized && streaming_active) {
         ESP_LOGI(TAG, "Step 3: (스트리밍 모드 — 모니터링 태스크 생략, 센서 경합 방지)");
     } else {
-        // 센서 초기화 실패 → 대기(LED 노랑=이상). GPIO 테스트로 빠지지 않고 원인을 알린다.
+        // 센서 초기화 실패 → 대기(LED 빨강 빠른 깜빡임=센서 이상). GPIO 테스트로 빠지지 않고 원인을 알린다.
         printf("\n");
         printf(COLOR_BG_RED COLOR_WHITE "  ✗ 센서를 찾을 수 없습니다  " COLOR_RESET "\n");
         printf(COLOR_RED  "  IIS3DWB WHO_AM_I 응답 없음 — SPI 배선/전원/센서 실장을 확인하세요." COLOR_RESET "\n");
         printf(COLOR_YELLOW "  이 디바이스는 정상 동작할 수 없습니다. 하드웨어 점검이 필요합니다." COLOR_RESET "\n\n");
-        ESP_LOGE(TAG_SENSOR, "센서 없음 — 진동 측정 불가 (LED 노랑으로 이상 표시)");
+        ESP_LOGE(TAG_SENSOR, "센서 없음 — 진동 측정 불가 (LED 빨강 빠른 깜빡임으로 센서 이상 표시)");
     }
 
-    // ===== LED 상태 감시 시작 (여기부터 파랑→초록/노랑으로 판정) =====
+    // ===== LED 상태 감시 시작 (여기부터 파랑→초록/빨강으로 판정) =====
     s_streaming_mode = streaming_active;
     s_serial_mode = serial_mode;                 // WiFi 미연결을 이상으로 보지 않게
     s_server_mode = server_mode;                 // 구독 전 무전송을 이상으로 보지 않게

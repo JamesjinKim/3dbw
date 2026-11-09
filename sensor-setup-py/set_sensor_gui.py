@@ -140,7 +140,7 @@ def build_nvs_bin(cfg, out_bin):
         int(cfg["rate"]), int(cfg["transport"]), int(cfg["read_mode"]),
         NVS_SIZE,
         full_scale_g=int(cfg["full_scale_g"]),
-        led_on=int(cfg.get("led_on", 0)),
+        led_on=int(cfg.get("led_on", 1)),
     )
     with open(out_bin, "wb") as f:
         f.write(data)
@@ -384,8 +384,8 @@ class SetupApp(tk.Tk):
                                  prefs.get("full_scale_g", 4))
         # 상태 LED — 기본은 꺼짐. 암실 현장에서는 빛이 나오면 안 되므로 필요할 때만 켠다.
         ttk.Label(meas, text="상태 LED").grid(row=3, column=0, sticky="w", padx=10, pady=3)
-        self.led_on = tk.BooleanVar(value=False)
-        ttk.Checkbutton(meas, text="LED 사용 (체크하지 않으면 꺼짐)",
+        self.led_on = tk.BooleanVar(value=True)          # 기본 켬 (SHT 공통 LED 규약). 암실 현장이면 해제
+        ttk.Checkbutton(meas, text="LED 사용 (암실 현장이면 해제)",
                         variable=self.led_on).grid(row=3, column=1, sticky="w",
                                                    padx=10, pady=3)
 

@@ -121,8 +121,8 @@ bool config_manager_get_dev_name(char *out, size_t len);
 /**
  * @brief 상태 LED 를 켜도 되는지 (NVS "led_on")
  *
- * 키가 없거나 0 이면 false — 암실 현장에서 빛이 새지 않도록 기본은 소등이다.
- * 설정툴의 'LED 사용' 을 체크해야 켜진다.
+ * 키가 없으면 true — 엔지니어가 현장에서 상태를 바로 알 수 있게 기본은 켬이다 (SHT 공통 LED 규약).
+ * 키가 0 이면 false: 암실 현장에서는 설정툴의 'LED 사용' 을 해제해 끈다.
  */
 bool config_manager_led_enabled(void);
 
