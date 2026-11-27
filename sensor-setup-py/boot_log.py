@@ -201,8 +201,10 @@ def parse_boot_log(text, expected=None):
         fail_lines = [l for l in text.splitlines()
                       if "Disconnected" in l or "reason:" in l]
         joined = "\n".join(fail_lines)
-        no_ap = (joined.count("reason: 201") + joined.count("reason: 205")
-                 + joined.count("NO_AP_FOUND"))
+        # AP 없음은 201(NO_AP_FOUND) 만이다. 205 는 CONNECTION_FAIL 로, 비밀번호가 틀리면 15 와
+        # 번갈아 오고 AP 가 이전 접속을 정리할 때도 온다 — 예전에는 205 를 AP 없음으로 세어
+        # 비밀번호 오류를 'SSID 없음' 으로 안내했다 (2026-11-27 실기: 15·205 교대 수신).
+        no_ap = joined.count("reason: 201") + joined.count("NO_AP_FOUND")
         # "reason: 2" 는 "reason: 201/205" 의 부분문자열이라 그대로 세면 안 된다.
         auth = (len(re.findall(r"reason: 15\b", joined))
                 + len(re.findall(r"reason: 2\b", joined))
@@ -445,6 +447,14 @@ _FIXTURES = [
      dict(wifi_status="ssid_not_found")),
     ("비밀번호 오류(reason 15)",
      "W (5000) WIFI_MGR: Disconnected reason: 15\n",
+     dict(wifi_status="auth_failed")),
+    ("비밀번호 오류 — 15·205 교대 (실기 로그 2026-11-27)를 SSID 없음으로 보지 않는다",
+     "W (6372) WIFI_MGR: Disconnected (reason: 15)\n"
+     "W (9788) WIFI_MGR: Disconnected (reason: 205)\n"
+     "W (21286) WIFI_MGR: Disconnected (reason: 15)\n"
+     "W (24703) WIFI_MGR: Disconnected (reason: 205)\n"
+     "W (28743) WIFI_MGR: Disconnected (reason: 15)\n"
+     "W (32159) WIFI_MGR: Disconnected (reason: 205)\n",
      dict(wifi_status="auth_failed")),
 ]
 
