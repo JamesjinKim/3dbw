@@ -16,6 +16,7 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_system.h"
 #include "led_strip.h"
 #include "wifi_manager.h"
 #include "config_manager.h"
@@ -67,13 +68,16 @@ static volatile TickType_t s_last_data_tick = 0;
 static volatile uint32_t s_sensor_err_streak = 0;
 static volatile bool     s_led_monitor_started = false;   // true 가 되면 OK/FAULT 판정 시작
 static volatile TickType_t s_monitor_start_tick = 0;      // 감시 시작 시각 (데이터 유예 계산용)
-static bool              s_streaming_mode = false;
+static volatile bool     s_streaming_mode = false;   // main loop 가 실행 중에 켤 수 있다 (WiFi 늦은 연결)
 // USB 직결(시리얼) 모드에서는 WiFi를 의도적으로 띄우지 않는다. 이때 WiFi 미연결을
 // "이상"으로 판정하면 정상 스트리밍 중에도 LED가 계속 빨강이 되어 고장으로 오인된다.
 // 이 플래그가 true 면 건강 판정에서 WiFi 항목을 아예 제외한다.
 static bool              s_serial_mode = false;
 // 서버 모드: 수집기가 구독하기 전에는 패킷을 보내지 않는 것이 정상이다 (데이터 정지로 보지 않는다)
 static bool              s_server_mode = false;
+// 스트리밍 조건(센서·설정)은 갖췄지만 WiFi 가 아직 연결되지 않아 시작을 미뤄 둔 상태.
+// 이때는 측정 태스크가 돌지 않으므로 '데이터 없음' 을 센서 이상으로 보지 않는다 (LED 는 네트워크 이상).
+static volatile bool     s_stream_pending = false;
 static char              s_wifi_ssid[33] = "";      // 설정 중지 안내에 쓰는 접속 대상 이름
 
 #if CONFIG_STATUS_LED_WS2812
@@ -217,6 +221,8 @@ static void led_status_task(void *pv)
                     prev_built = s.packets_built; prev_sent = s.packets_sent; prev_errors = s.send_errors;
                     sensor_ok = (now - last_built_tick) < stale;
                     send_ok = idle || (now - last_sent_tick) < stale;
+                } else if (s_stream_pending) {
+                    sensor_ok = true;            // WiFi 를 기다리느라 측정을 미뤄 둔 것 — 센서 탓이 아니다
                 } else {
                     sensor_ok = (now - s_last_data_tick) < stale && s_sensor_err_streak < 3;
                 }
@@ -566,9 +572,10 @@ static esp_err_t init_wifi(void)
     // 성공하거나, 시도 한도를 다 써서 실패 신호가 올 때까지 기다린다.
     // (예전에는 30초만 기다리고 '없이 계속 진행' 해, 나중에 연결돼도 스트리밍을 영영 시작하지 않았다)
     // 시간 한도는 안전장치일 뿐이다 — 시도 1회는 길어야 수십 초.
+    // 못 붙었어도 wifi_manager 는 배경에서 계속 시도한다 → ESP_ERR_TIMEOUT 은 'WiFi 기동됨, 아직 미연결'.
     ret = wifi_manager_wait_for_connection((uint32_t)max_retry * 30000u);
     if (ret != ESP_OK) {
-        return ESP_FAIL;
+        return ESP_ERR_TIMEOUT;
     }
 
     char ip_str[16];
@@ -589,37 +596,91 @@ static esp_err_t init_wifi(void)
 }
 
 /**
- * WiFi 연결 실패 → 에러를 띄우고 설정을 중지한다. 돌아오지 않는다.
+ * WiFi 이상 판정 한도를 다 썼을 때 알린다. 멈추지 않는다.
  *
- * WiFi 연결은 모든 동작의 첫째 조건이다. 연결 없이 센서를 돌리면 데이터는 어디에도
- * 도달하지 않는데 장치는 정상처럼 보인다(조용한 고장). 그래서 시도 한도를 다 쓰면
- * 센서·스트리밍을 시작하지 않고(실행 중이면 멈추고) 이 상태로 머문다.
- * 시리얼 콘솔에 이유를 10초마다 다시 찍어, 설정 도구나 모니터를 늦게 연결해도 보이게 한다.
- * 복구: WiFi/AP 를 점검한 뒤 전원 재투입, 또는 설정 도구로 재설정(재시작 포함).
+ * WiFi 연결은 모든 동작의 첫째 조건이다. 연결 없이 센서가 정상처럼 보이면 데이터는 어디에도
+ * 도달하지 않는 조용한 고장이 된다. 그래서 크게 알리고 LED 를 네트워크 이상으로 두되,
+ * 예전처럼 설정을 중지하지는 않는다 — 정지하면 AP 가 1분쯤 꺼졌다 켜지거나 정전 뒤 AP 가
+ * 센서보다 늦게 올라올 때 모든 센서가 사람 손을 탈 때까지 멈춘다 (2026-11-27 검토).
+ * wifi_manager 가 배경에서 계속 시도하고, 연결되면 main loop 가 측정·전송을 시작/재개한다.
+ * 오래(CONFIG_WIFI_RESTART_IF_DOWN_SEC) 안 되면 재부팅해 처음부터 다시 시도한다.
+ *
+ * 배너 문구는 설정 도구가 실패 표지로 읽는다 (device.py / boot_log.py) — 바꾸면 도구도 같이.
  */
-static void wifi_fail_halt(const char *phase)
+static void wifi_fail_notice(const char *phase)
 {
-    uint8_t tries = wifi_manager_get_max_retry();
-    if (s_streaming_mode) {
-        sensor_streamer_stop();
-        s_streaming_mode = false;
-    }
-    s_last_data_tick = xTaskGetTickCount();
-    s_monitor_start_tick = s_last_data_tick;
-    s_led_monitor_started = true;            // LED: WiFi 미연결 → 네트워크 이상(빨강 느린 깜빡임)
-
     printf("\n");
-    printf(COLOR_BG_RED COLOR_WHITE "  ✗ WiFi 연결 실패 — 설정 중지  " COLOR_RESET "\n");
+    printf(COLOR_BG_RED COLOR_WHITE "  ✗ WiFi 연결 실패 — 계속 재시도 중  " COLOR_RESET "\n");
     printf(COLOR_RED "  %s: '%s' 에 %d회 연결을 시도했지만 모두 실패했습니다." COLOR_RESET "\n",
-           phase, s_wifi_ssid, tries);
-    printf(COLOR_YELLOW "  센서 측정과 데이터 전송을 하지 않습니다." COLOR_RESET "\n");
-    printf(COLOR_YELLOW "  WiFi 이름·비밀번호·AP 전원·거리를 확인한 뒤 전원을 다시 넣거나 설정 도구로 재설정하세요." COLOR_RESET "\n\n");
+           phase, s_wifi_ssid, wifi_manager_get_max_retry());
+    printf(COLOR_YELLOW "  간격을 늘려 계속 시도하고, 연결되는 순간 측정·전송을 시작(재개)합니다." COLOR_RESET "\n");
+    printf(COLOR_YELLOW "  설치·설정 중이라면 WiFi 이름·비밀번호·AP 전원·거리를 확인하세요." COLOR_RESET "\n\n");
+}
 
-    while (1) {
-        ESP_LOGE(TAG_WIFI, "WiFi 연결 실패로 설정 중지 (%s, SSID: %s, %d회 시도) — 전원 재투입 또는 재설정 필요",
-                 phase, s_wifi_ssid, tries);
-        vTaskDelay(pdMS_TO_TICKS(10000));
+/**
+ * Step 4 — 센서 데이터 스트리밍 시작 (부팅 때, 또는 WiFi 가 늦게 연결된 순간 main loop 에서).
+ * @return sensor_streamer_start() 결과
+ */
+static esp_err_t start_streaming(const config_stream_t *scfg, bool serial_mode, bool server_mode)
+{
+    /* 시리얼(USB 직결) 모드의 설정 복구는 PC 설정 툴이 esptool 경로로
+     * 수행한다(NVS 바이너리를 직접 플래시). 이때 칩은 ROM 부트로더로
+     * 진입하므로 앱이 무엇을 하고 있든 무관하며, 부팅 직후의 대기 창도
+     * 필요 없다. 시리얼 프로토콜 명령에는 스트리밍 설정을 바꾸는 것이
+     * 없으므로 여기서 시간을 벌어봐야 되돌릴 수 있는 것도 없다. */
+
+    ESP_LOGI(TAG, "");
+    ESP_LOGI(TAG, "Step 4: 센서 데이터 스트리밍 시작");
+    sensor_streamer_config_t st = {
+        .sensor       = &iis3dwb_handle,
+        .server_ip    = scfg->server_ip,
+        .server_port  = scfg->server_port,
+        .rate_step    = scfg->rate_step,
+        .transport    = (stream_transport_type_t)scfg->transport,
+        .read_mode    = scfg->read_mode,
+        .full_scale_g = scfg->full_scale_g,
+        .wait_subscriber = server_mode,
+    };
+    esp_err_t sret = sensor_streamer_start(&st);
+    if (sret == ESP_OK && !serial_mode) {
+        // 센서 찾기 응답(두 모드) + 서버 모드 구독 처리
+        char name[CONFIG_MGR_NAME_MAX_LEN + 1];
+        config_manager_get_dev_name(name, sizeof(name));
+        stream_link_config_t lc = {
+            .server_mode  = server_mode,
+            .name         = name,
+            .port         = scfg->server_port,
+            .dest_ip      = scfg->server_ip,
+            .rate_step    = scfg->rate_step,
+            .full_scale_g = scfg->full_scale_g,
+        };
+        if (stream_link_start(&lc) != ESP_OK) {
+            ESP_LOGE(TAG, "연결 관리 시작 실패 — 대기 포트 %u", scfg->server_port);
+        }
     }
+    if (sret == ESP_OK && server_mode) {
+        printf("\n");
+        printf(COLOR_BG_GREEN COLOR_WHITE "  📡 서버 모드 대기 중 — 수집기 구독을 기다립니다  " COLOR_RESET "\n");
+        printf(COLOR_GREEN "  ← 대기 포트 %u (%lu Hz) · 찾기 포트 %d" COLOR_RESET "\n",
+               scfg->server_port, sensor_streamer_rate_hz(scfg->rate_step),
+               STREAM_LINK_DISCOVERY_PORT);
+        printf("\n");
+    } else if (sret == ESP_OK) {
+        /* 시리얼 모드에서는 printf 출력이 USB 패킷 스트림에 그대로 섞여
+         * 앞쪽 패킷을 깨뜨린다(로그 레벨 NONE 은 printf 를 막지 못함).
+         * 따라서 이 안내 배너는 WiFi 모드에서만 출력한다. */
+        if (!serial_mode) {
+            printf("\n");
+            printf(COLOR_BG_GREEN COLOR_WHITE "  📡 센서 데이터 스트리밍 중!  " COLOR_RESET "\n");
+            printf(COLOR_GREEN "  → %s:%u (%lu Hz)" COLOR_RESET "\n",
+                   scfg->server_ip, scfg->server_port,
+                   sensor_streamer_rate_hz(scfg->rate_step));
+            printf("\n");
+        }
+    } else {
+        ESP_LOGE(TAG, "스트리밍 시작 실패: %s", esp_err_to_name(sret));
+    }
+    return sret;
 }
 
 // ============================================================================
@@ -668,14 +729,21 @@ void app_main(void)
     // ===== WiFi Initialization =====
     // NVS에 저장된 설정으로 연결. 설정 없으면 설정 대기 모드.
     // 시리얼(USB 직결) 모드에서는 WiFi가 전혀 필요 없으므로 통째로 건너뛴다.
+    // WiFi 가 기동되어 (연결됐든 아직이든) 배경에서 연결을 유지·시도하고 있는가.
+    // true 면 장기 미연결 시 재부팅 안전장치가 돈다.
+    bool wifi_running = false;
     if (!serial_mode) {
         ESP_LOGI(TAG, "Step 1: WiFi Initialization");
         ret = init_wifi();
         if (ret == ESP_ERR_NOT_FOUND) {
             ESP_LOGW(TAG_WIFI, "WiFi 미설정 — 설정 툴 대기 중 (센서 기능은 계속 동작)");
+        } else if (ret == ESP_ERR_TIMEOUT) {
+            wifi_running = true;
+            wifi_fail_notice("부팅 연결");    // 멈추지 않는다 — 연결되면 main loop 가 전송을 시작
         } else if (ret != ESP_OK) {
-            wifi_fail_halt("부팅 연결");      // 돌아오지 않는다
+            ESP_LOGE(TAG_WIFI, "WiFi 초기화 실패 — WiFi 없이 계속 진행 (%s)", esp_err_to_name(ret));
         } else {
+            wifi_running = true;
             ESP_LOGI(TAG, "WiFi connected successfully!");
         }
     } else {
@@ -702,9 +770,18 @@ void app_main(void)
     // 시리얼 모드는 WiFi 연결이 필요 없다.
     bool streaming_active = (iis3dwb_initialized && has_stream
                              && (serial_mode || wifi_manager_is_connected()));
+    // 스트리밍 조건은 갖췄는데 WiFi 만 아직 → 연결되는 순간 main loop 가 시작한다.
+    // 그동안 모니터링 태스크를 돌리지 않는다 (나중에 스트리머와 센서를 두고 다투지 않게).
+    // 지금 바로 스트리머를 띄우지 않는 이유: '스트리밍 시작' 표지가 미연결 상태에서 찍히면
+    // 설정 도구가 비밀번호가 틀린 센서도 성공으로 판정한다.
+    bool stream_pending = (!streaming_active && iis3dwb_initialized && has_stream
+                           && wifi_running);
 
     // ===== Start IIS3DWB Sensor Reading Task =====
-    if (iis3dwb_initialized && !streaming_active) {
+    if (stream_pending) {
+        ESP_LOGW(TAG, "Step 3: 스트리밍 대기 — WiFi 가 연결되면 자동으로 시작 (→ %s:%u)",
+                 scfg.server_ip, scfg.server_port);
+    } else if (iis3dwb_initialized && !streaming_active) {
         // 스트리밍이 아닐 때만 모니터링 태스크 가동 (FIFO와 SPI/센서 경합 방지)
         ESP_LOGI(TAG, "");
         ESP_LOGI(TAG, "Step 3: Starting Vibration Monitoring");
@@ -722,6 +799,7 @@ void app_main(void)
 
     // ===== LED 상태 감시 시작 (여기부터 파랑→초록/빨강으로 판정) =====
     s_streaming_mode = streaming_active;
+    s_stream_pending = stream_pending;           // 측정 미룸을 센서 이상으로 보지 않게
     s_serial_mode = serial_mode;                 // WiFi 미연결을 이상으로 보지 않게
     s_server_mode = server_mode;                 // 구독 전 무전송을 이상으로 보지 않게
     s_last_data_tick = xTaskGetTickCount();      // 판정 유예(첫 데이터 대기)
@@ -729,82 +807,62 @@ void app_main(void)
     s_led_monitor_started = true;
 
     // ===== Step 4: 센서 데이터 스트리밍 =====
-    // 조건: 센서 정상 + 스트리밍 설정 존재 + (시리얼 모드이거나 WiFi 연결됨)
-    // 시리얼 모드는 WiFi 연결이 필요 없다.
-    bool can_stream = iis3dwb_initialized && has_stream &&
-                      (serial_mode || wifi_manager_is_connected());
-
-    if (can_stream) {
-        /* 시리얼(USB 직결) 모드의 설정 복구는 PC 설정 툴이 esptool 경로로
-         * 수행한다(NVS 바이너리를 직접 플래시). 이때 칩은 ROM 부트로더로
-         * 진입하므로 앱이 무엇을 하고 있든 무관하며, 부팅 직후의 대기 창도
-         * 필요 없다. 시리얼 프로토콜 명령에는 스트리밍 설정을 바꾸는 것이
-         * 없으므로 여기서 시간을 벌어봐야 되돌릴 수 있는 것도 없다. */
-
-        ESP_LOGI(TAG, "");
-        ESP_LOGI(TAG, "Step 4: 센서 데이터 스트리밍 시작");
-        sensor_streamer_config_t st = {
-            .sensor       = &iis3dwb_handle,
-            .server_ip    = scfg.server_ip,
-            .server_port  = scfg.server_port,
-            .rate_step    = scfg.rate_step,
-            .transport    = (stream_transport_type_t)scfg.transport,
-            .read_mode    = scfg.read_mode,
-            .full_scale_g = scfg.full_scale_g,
-            .wait_subscriber = server_mode,
-        };
-        esp_err_t sret = sensor_streamer_start(&st);
-        if (sret == ESP_OK && !serial_mode) {
-            // 센서 찾기 응답(두 모드) + 서버 모드 구독 처리
-            char name[CONFIG_MGR_NAME_MAX_LEN + 1];
-            config_manager_get_dev_name(name, sizeof(name));
-            stream_link_config_t lc = {
-                .server_mode  = server_mode,
-                .name         = name,
-                .port         = scfg.server_port,
-                .dest_ip      = scfg.server_ip,
-                .rate_step    = scfg.rate_step,
-                .full_scale_g = scfg.full_scale_g,
-            };
-            if (stream_link_start(&lc) != ESP_OK) {
-                ESP_LOGE(TAG, "연결 관리 시작 실패 — 대기 포트 %u", scfg.server_port);
-            }
-        }
-        if (sret == ESP_OK && server_mode) {
-            printf("\n");
-            printf(COLOR_BG_GREEN COLOR_WHITE "  📡 서버 모드 대기 중 — 수집기 구독을 기다립니다  " COLOR_RESET "\n");
-            printf(COLOR_GREEN "  ← 대기 포트 %u (%lu Hz) · 찾기 포트 %d" COLOR_RESET "\n",
-                   scfg.server_port, sensor_streamer_rate_hz(scfg.rate_step),
-                   STREAM_LINK_DISCOVERY_PORT);
-            printf("\n");
-        } else if (sret == ESP_OK) {
-            /* 시리얼 모드에서는 printf 출력이 USB 패킷 스트림에 그대로 섞여
-             * 앞쪽 패킷을 깨뜨린다(로그 레벨 NONE 은 printf 를 막지 못함).
-             * 따라서 이 안내 배너는 WiFi 모드에서만 출력한다. */
-            if (!serial_mode) {
-                printf("\n");
-                printf(COLOR_BG_GREEN COLOR_WHITE "  📡 센서 데이터 스트리밍 중!  " COLOR_RESET "\n");
-                printf(COLOR_GREEN "  → %s:%u (%lu Hz)" COLOR_RESET "\n",
-                       scfg.server_ip, scfg.server_port,
-                       sensor_streamer_rate_hz(scfg.rate_step));
-                printf("\n");
-            }
-        } else {
-            ESP_LOGE(TAG, "스트리밍 시작 실패: %s", esp_err_to_name(sret));
-        }
-    } else {
+    // 조건: 센서 정상 + 스트리밍 설정 존재 + (시리얼 모드이거나 WiFi 연결됨).
+    // WiFi 만 아직이면(stream_pending) main loop 가 연결되는 순간 시작한다.
+    if (streaming_active) {
+        start_streaming(&scfg, serial_mode, server_mode);
+    } else if (!stream_pending) {
         ESP_LOGI(TAG, "스트리밍 비활성 (센서/WiFi/서버설정 중 하나 미충족)");
     }
 
     // ===== Main Loop (WiFi 감시 1초 · 스트리밍 통계 10초) =====
+    // WiFi 이상이어도 멈추지 않는다. 연결되면 미뤄 둔 전송을 시작하고, 오래 안 되면 재부팅한다.
+    // 재부팅은 WiFi 드라이버가 드물게 멈춘 경우의 안전장치다 — 정지가 아니라 처음부터 다시 시도하는
+    // 것이라 사람 손이 필요 없다 (AP 가 오래 꺼져 있으면 이 주기로 반복). 베트남 현장판 3faf4b2 와 같은 방식.
     uint32_t loop_sec = 0;
+    uint32_t wifi_down_sec = 0;
+    bool fail_announced = wifi_manager_has_failed();    // 부팅 때 실패는 이미 알렸다
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        // 실행 중 끊긴 뒤 재연결 시도 한도를 다 썼으면 멈춘다 (USB 직결 모드는 WiFi 무관)
-        if (!serial_mode && wifi_manager_has_failed()) {
-            wifi_fail_halt("재연결");        // 돌아오지 않는다
+        loop_sec++;
+
+        if (!serial_mode && wifi_running) {             // USB 직결 모드는 WiFi 무관
+            bool failed = wifi_manager_has_failed();
+            if (failed && !fail_announced) {
+                wifi_fail_notice("재연결");             // 실행 중 끊긴 뒤 한도를 다 씀 — 계속 시도
+            }
+            fail_announced = failed;
+
+            if (wifi_manager_is_connected()) {
+                wifi_down_sec = 0;
+                if (s_stream_pending) {
+                    ESP_LOGI(TAG_WIFI, "WiFi 연결됨 — 미뤄 둔 측정·전송을 시작");
+                    s_last_data_tick = xTaskGetTickCount();   // LED 판정 유예(첫 데이터 대기)
+                    s_monitor_start_tick = s_last_data_tick;
+                    if (start_streaming(&scfg, serial_mode, server_mode) == ESP_OK) {
+                        s_streaming_mode = true;
+                    }
+                    s_stream_pending = false;
+                }
+            } else {
+                wifi_down_sec++;
+                if (failed && (wifi_down_sec % 10) == 0) {
+                    ESP_LOGE(TAG_WIFI, "WiFi 연결 실패 — 계속 재시도 중 (SSID: %s, 미연결 %lu초%s)",
+                             s_wifi_ssid, wifi_down_sec,
+                             s_stream_pending ? ", 연결되면 측정·전송 시작" : "");
+                }
+#if CONFIG_WIFI_RESTART_IF_DOWN_SEC > 0
+                if (wifi_down_sec >= CONFIG_WIFI_RESTART_IF_DOWN_SEC) {
+                    ESP_LOGE(TAG_WIFI, "WiFi %lu초 동안 연결 안 됨 — 재부팅해 처음부터 다시 시도",
+                             wifi_down_sec);
+                    vTaskDelay(pdMS_TO_TICKS(200));     // 로그가 나갈 시간
+                    esp_restart();
+                }
+#endif
+            }
         }
-        if (++loop_sec % 10) {
+
+        if (loop_sec % 10) {
             continue;
         }
         sensor_streamer_stats_t st;
