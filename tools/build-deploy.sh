@@ -78,6 +78,13 @@ if cfg.get("WIFI_PREFER_NVS") is not True:
     fail.append("CONFIG_WIFI_PREFER_NVS 가 y 가 아닙니다 (NVS WiFi 가 무시됩니다)")
 if cfg.get("IDF_TARGET") != "esp32s3":
     fail.append("IDF_TARGET=%r (esp32s3 여야 합니다)" % cfg.get("IDF_TARGET"))
+# 2.0.0~ 무선 업데이트 구성: 8 MB · 앱 칸 2개(partitions.csv) · 되돌리기 부트로더
+if cfg.get("ESPTOOLPY_FLASHSIZE") != "8MB":
+    fail.append("플래시 크기 %r (8MB 여야 합니다 — 2.0.0 OTA 구성)" % cfg.get("ESPTOOLPY_FLASHSIZE"))
+if cfg.get("PARTITION_TABLE_CUSTOM") is not True:
+    fail.append("파티션 표가 partitions.csv 가 아닙니다 (앱 칸 2개 필요)")
+if cfg.get("BOOTLOADER_APP_ROLLBACK_ENABLE") is not True:
+    fail.append("CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE 가 꺼져 있습니다 (새 펌웨어 자동 되돌림)")
 # 보안 부트/플래시 암호화가 켜져 있으면 고객 측 esptool 쓰기가 실패한다
 for k in ("SECURE_BOOT", "SECURE_FLASH_ENC_ENABLED"):
     if cfg.get(k):
@@ -90,6 +97,7 @@ if fail:
 print("  ✓ CONFIG_WIFI_PREFER_NVS=y")
 print("  ✓ IDF_TARGET=esp32s3")
 print("  ✓ secure boot / flash encryption off")
+print("  ✓ 8MB · 앱 칸 2개 · 되돌리기 부트로더 (OTA)")
 PY
 
 # ---- 펌웨어 버전 (CMakeLists.txt: version.txt + 커밋) ----

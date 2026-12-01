@@ -23,6 +23,7 @@
 #include "serial_protocol.h"
 #include "sensor_streamer.h"
 #include "stream_link.h"
+#include "ota_update.h"
 #include "iis3dwb.h"
 #include "sdkconfig.h"
 
@@ -55,7 +56,8 @@ static bool iis3dwb_initialized = false;
 // "데이터 정지"로 보였는데, 이제 조립(packets_built)과 전송(packets_sent)을 따로 봐서 네트워크 이상으로 표시한다.
 // ============================================================================
 typedef enum { LED_STATE_BOOT = 0, LED_STATE_OK, LED_STATE_SENSOR_FAULT, LED_STATE_IDLE, LED_STATE_NET_FAULT,
-               LED_STATE_CONNECTING } led_state_t;
+               LED_STATE_CONNECTING, LED_STATE_OTA } led_state_t;
+// 2.0.0~: 펌웨어 업데이트 중 → 보라 빠른 깜빡임 (가장 높은 우선순위, 측정이 멈춘 이유를 보여 준다)
 
 #define LED_BRIGHT        120   // WS2812 밝기 (0~255)
 #define LED_DATA_STALE_MS 3000  // 이 시간 동안 새 데이터가 없으면 "정지"로 판정
@@ -204,7 +206,12 @@ static void led_status_task(void *pv)
         // ---- 0.5초마다 판정 ----
         if (t_ms % 500 == 0) {
             led_state_t st = LED_STATE_BOOT;
-            if (s_led_monitor_started) {
+            if (ota_update_active()) {
+                st = LED_STATE_OTA;
+                if (prev != LED_STATE_OTA) {
+                    ESP_LOGW(TAG, "LED 상태: 펌웨어 업데이트 중(보라 빠른 깜빡임) — 측정 정지");
+                }
+            } else if (s_led_monitor_started) {
                 TickType_t now = xTaskGetTickCount();
                 const TickType_t stale = pdMS_TO_TICKS(LED_DATA_STALE_MS);
                 bool wifi_ok = wifi_manager_is_connected();
@@ -289,6 +296,9 @@ static void led_status_task(void *pv)
             break;
         case LED_STATE_IDLE:
             if ((t_ms % 2000) < 150) led_rgb(0, 255, 0); else led_rgb(0, 0, 0);
+            break;
+        case LED_STATE_OTA:
+            if ((t_ms / LED_FAULT_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(160, 0, 255);
             break;
         default:
             if ((t_ms / LED_WAIT_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(0, 0, 255);
@@ -621,6 +631,37 @@ static void wifi_fail_notice(const char *phase)
  * Step 4 — 센서 데이터 스트리밍 시작 (부팅 때, 또는 WiFi 가 늦게 연결된 순간 main loop 에서).
  * @return sensor_streamer_start() 결과
  */
+static sensor_streamer_config_t s_streamer_cfg;     // 업데이트 실패 뒤 같은 설정으로 다시 시작 (ota_resume)
+static bool s_ota_paused = false;
+
+/* 무선 업데이트 훅 (ota_update.c 태스크에서 부름). 플래시 쓰기 중 FIFO 가 넘치므로 측정을 멈춘다 */
+static void ota_pause(void)
+{
+    if (s_streaming_mode) {
+        ESP_LOGW(TAG, "펌웨어 업데이트 — 측정·전송을 멈춥니다");
+        sensor_streamer_stop();
+        s_ota_paused = true;
+    }
+}
+
+static void ota_resume(void)
+{
+    if (!s_ota_paused) {
+        return;
+    }
+    s_ota_paused = false;
+    s_last_data_tick = xTaskGetTickCount();       // LED 판정 유예
+    s_monitor_start_tick = s_last_data_tick;
+    if (sensor_streamer_start(&s_streamer_cfg) == ESP_OK) {
+        stream_link_reapply_dest();
+        ESP_LOGW(TAG, "펌웨어 업데이트가 끝나지 않아 지금 펌웨어로 측정·전송을 다시 시작합니다");
+    } else {
+        ESP_LOGE(TAG, "측정 재시작 실패 — 재부팅");
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
+    }
+}
+
 static esp_err_t start_streaming(const config_stream_t *scfg, bool serial_mode, bool server_mode)
 {
     /* 시리얼(USB 직결) 모드의 설정 복구는 PC 설정 툴이 esptool 경로로
@@ -641,6 +682,7 @@ static esp_err_t start_streaming(const config_stream_t *scfg, bool serial_mode, 
         .full_scale_g = scfg->full_scale_g,
         .wait_subscriber = server_mode,
     };
+    s_streamer_cfg = st;
     esp_err_t sret = sensor_streamer_start(&st);
     if (sret == ESP_OK && !serial_mode) {
         // 센서 찾기 응답(두 모드) + 서버 모드 구독 처리
@@ -701,6 +743,10 @@ void app_main(void)
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Config manager 초기화 실패: %s", esp_err_to_name(ret));
     }
+
+    // ===== 무선 업데이트 (2.0.0~) — 새 펌웨어 확정 대기면 120초 타이머 =====
+    const ota_update_hooks_t ota_hooks = { .pause = ota_pause, .resume = ota_resume };
+    ota_update_init(&ota_hooks);
 
     // ===== 상태 LED =====
     // 켤지 말지가 NVS 설정이라 설정 관리자 뒤에 둔다 (기본 소등 — 암실 현장).
@@ -826,6 +872,15 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(1000));
         loop_sec++;
 
+        // 새 펌웨어 확정 (2.0.0~): 진동 칩 정상 + 게이트웨이 구독(서버 모드) / 첫 전송(클라이언트·USB 직결)
+        if (ota_update_pending() && iis3dwb_initialized && s_streaming_mode) {
+            sensor_streamer_stats_t cs;
+            sensor_streamer_get_stats(&cs);
+            if (server_mode ? stream_link_has_subscriber() : cs.packets_sent > 0) {
+                ota_update_confirm();
+            }
+        }
+
         if (!serial_mode && wifi_running) {             // USB 직결 모드는 WiFi 무관
             bool failed = wifi_manager_has_failed();
             if (failed && !fail_announced) {
@@ -852,7 +907,7 @@ void app_main(void)
                              s_stream_pending ? ", 연결되면 측정·전송 시작" : "");
                 }
 #if CONFIG_WIFI_RESTART_IF_DOWN_SEC > 0
-                if (wifi_down_sec >= CONFIG_WIFI_RESTART_IF_DOWN_SEC) {
+                if (wifi_down_sec >= CONFIG_WIFI_RESTART_IF_DOWN_SEC && !ota_update_active()) {
                     ESP_LOGE(TAG_WIFI, "WiFi %lu초 동안 연결 안 됨 — 재부팅해 처음부터 다시 시도",
                              wifi_down_sec);
                     vTaskDelay(pdMS_TO_TICKS(200));     // 로그가 나갈 시간

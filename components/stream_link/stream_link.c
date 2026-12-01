@@ -20,11 +20,12 @@
 #include "esp_wifi.h"
 #include "sensor_streamer.h"
 #include "wifi_manager.h"
+#include "ota_update.h"
 
 static const char *TAG = "LINK";
 
 #define MSG_PREFIX "WDAQ1 "
-#define RX_BUF     160
+#define RX_BUF     512     /* OTA 명령 JSON (주소·sha256 포함 약 250자) */
 #define TX_BUF     512
 
 static struct {
@@ -96,10 +97,14 @@ static void send_hello(const struct sockaddr_in *to)
     snprintf(buf, sizeof(buf),
              MSG_PREFIX "HELLO {\"proto\":1,\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
              "\"name\":\"%s\",\"ip\":\"%s\",\"mode\":\"%s\",\"port\":%u,\"dest\":%s,"
-             "\"fw\":\"%s\",\"rate_step\":%u,\"fs\":%u,\"busy\":%s,\"rssi\":%d}",
+             "\"fw\":\"%s\",\"rate_step\":%u,\"fs\":%u,\"busy\":%s,\"rssi\":%d,"
+             "\"slot\":\"%s\",\"pending\":%s,\"rollback_from\":%s%s%s,\"ota\":\"%s\"}",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
              L.name, ip, L.cfg.server_mode ? "server" : "client", L.cfg.port, dest,
-             esp_app_get_description()->version, L.cfg.rate_step, L.cfg.full_scale_g, busy, L.rssi);
+             esp_app_get_description()->version, L.cfg.rate_step, L.cfg.full_scale_g, busy, L.rssi,
+             ota_update_slot(), ota_update_pending() ? "true" : "false",
+             ota_update_rollback_from()[0] ? "\"" : "", ota_update_rollback_from()[0] ? ota_update_rollback_from() : "null",
+             ota_update_rollback_from()[0] ? "\"" : "", ota_update_state_name());
     reply(L.disc_sock, to, buf);
 }
 
@@ -176,9 +181,41 @@ static void handle_ctl(const char *msg, const struct sockaddr_in *from)
             drop_subscription("수집기 해지");
         }
         reply(L.ctl_sock, from, MSG_PREFIX "BYE");
+    } else if (sscanf(msg, "OTA %x", &sess) == 1) {
+        /* 무선 펌웨어 업데이트 (2.0.0~): 구독 중인 수집기(세션 주인)의 명령만 받는다 */
+        static char ota_resp[256], out[TX_BUF];
+        const char *js = strchr(msg, '{');
+        if (!(L.subscribed && sess == L.session && L.owner.sin_addr.s_addr == from->sin_addr.s_addr
+              && L.owner.sin_port == from->sin_port)) {
+            snprintf(out, sizeof(out), MSG_PREFIX "OTA-ERR %04x -1 {\"ok\":false,\"error\":\"not the subscriber\"}", sess);
+        } else if (!js) {
+            snprintf(out, sizeof(out), MSG_PREFIX "OTA-ERR %04x -1 {\"ok\":false,\"error\":\"no json\"}", sess);
+        } else {
+            L.last_seen_us = esp_timer_get_time();       /* 명령도 유지 신호로 본다 */
+            int code = ota_update_handle(js, strlen(js), ota_resp, sizeof(ota_resp));
+            if (strstr(js, "\"status\"") && code == 0) {
+                snprintf(out, sizeof(out), MSG_PREFIX "OTA-ST %s", ota_resp);
+            } else if (code == 0) {
+                snprintf(out, sizeof(out), MSG_PREFIX "OTA-OK %04x %s", sess, ota_resp);
+            } else {
+                snprintf(out, sizeof(out), MSG_PREFIX "OTA-ERR %04x %d %s", sess, code, ota_resp);
+            }
+        }
+        reply(L.ctl_sock, from, out);
     } else if (strncmp(msg, "DISCOVER", 8) == 0) {
         send_hello(from);                        /* 대기 포트로 직접 물어도 답한다 */
     }
+}
+
+/* 업데이트 진행이 바뀌었으면 구독 중인 수집기에 먼저 알린다 (UDP 라 잃을 수 있어 수집기는 status 도 묻는다) */
+static void push_ota_status(void)
+{
+    static char js[256], out[TX_BUF];
+    if (!ota_update_take_status(js, sizeof(js)) || !L.subscribed || L.ctl_sock < 0) {
+        return;
+    }
+    snprintf(out, sizeof(out), MSG_PREFIX "OTA-ST %s", js);
+    reply(L.ctl_sock, &L.owner, out);
 }
 
 static int recv_msg(int sock, char *buf, struct sockaddr_in *from)
@@ -220,6 +257,7 @@ static void link_task(void *arg)
                 handle_ctl(buf + strlen(MSG_PREFIX), &from);
             }
         }
+        push_ota_status();
         /* 유지 신호가 끊긴 수집기 → 전송을 멈추고 다시 대기 */
         if (L.subscribed && esp_timer_get_time() - L.last_seen_us > (int64_t)STREAM_LINK_TIMEOUT_MS * 1000) {
             drop_subscription("유지 신호 없음 10초");
@@ -266,4 +304,11 @@ esp_err_t stream_link_start(const stream_link_config_t *cfg)
 bool stream_link_has_subscriber(void)
 {
     return L.subscribed;
+}
+
+void stream_link_reapply_dest(void)
+{
+    if (L.subscribed) {
+        sensor_streamer_set_dest(&L.owner);   /* 측정을 다시 시작한 뒤 (업데이트 실패) 같은 세션으로 이어 보냄 */
+    }
 }

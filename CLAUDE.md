@@ -17,6 +17,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   기능 x.Y.0, **USB 로 다시 구워야 하는 변경(파티션·부트로더)은 X.0.0** (OTA 파티션 전환이 2.0.0 예정).
   1.0.0 이전 펌웨어는 커밋 해시만 보고한다(c34785e 등) — sht-gw 는 이를 1.0.0 보다 오래된 것으로 본다.
   출하 빌드를 만들면 `git tag fw-1.0.0` 처럼 번호 태그를 단다.
+- **펌웨어 2.0.0~ (브랜치 `fw-2.0`): 무선 업데이트(OTA) · 자동 되돌림** — 설계 `new-sht/design/진동펌웨어_2.0.0_설계.md`.
+  플래시 8 MB, `partitions.csv` (nvs 0x9000 · phy 0xF000 · ota_0 0x10000 · ota_1 0x210000 각 2 MB · otadata 0x410000),
+  `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`. 1.x 에서는 USB 로 한 번 굽고(부트로더·파티션 변경) 그 뒤 2.x 는 무선.
+  `components/ota_update`: 구독 세션의 `OTA <세션> {json}` (stream_link.c) → 측정 정지 → HTTP 내려받기 →
+  sha256·머리말 확인 → 재부팅. 새 펌웨어는 진동 칩 정상 + 게이트웨이 SUB(클라이언트·USB 직결은 첫 전송)를 120초 안에
+  받아야 확정, 못 하면 부트로더가 되돌린다. 실패하면 지금 펌웨어로 측정을 다시 시작한다. 업데이트 중 LED 보라 빠른 깜빡임.
+  `tools/build-deploy.sh` 가 8 MB·앱 칸 2개·되돌리기를 확인한다. **개발 빌드는 저장소의 `sdkconfig`(git 무시)가 예전 2 MB
+  값을 갖고 있으면 그대로 쓴다 — 지우거나 `idf.py reconfigure` 한다.**
 - OTA 계획의 최신판은 `new-sht/design/OTA_펌웨어업데이트_기획.md` (진동·열화상 공통).
 
 ## 프로젝트 개요
@@ -448,8 +456,7 @@ WiFi 가 붙기 전에 찍히면 비밀번호가 틀린 센서도 '설정 성공
 - `✗ WiFi 연결 실패 — 계속 재시도 중` (실패 표지) / 10초마다 `WiFi 연결 실패 — 계속 재시도 중 (SSID: …, 미연결 N초…)`
 - `Step 3: 스트리밍 대기 — …` / `WiFi 연결됨 — 미뤄 둔 측정·전송을 시작` / `WiFi 연결 복구 — …`
 - 예전 표지 `WiFi 연결 실패 — 설정 중지`, `WiFi 연결 실패로 설정 중지` 는 더 찍지 않는다.
-  sht-gw·mirae 의 device.py 는 아직 예전 표지만 안다 — 이 펌웨어를 그쪽 묶음에 넣을 때 함께 고친다
-  (안 고치면 WiFi 실패 센서를 대기 시간 끝까지 기다린 뒤 일반 실패로 보고한다).
+  sht-gw device.py 는 2026-12-01(d7581b2) 에 새 표지·reason 210 을 알게 고쳤다. mirae(동결)는 예전 표지만 안다.
 
 **고친 결함 (2026-10-15 이전 동작):**
 - 시도 한도(`max_retry`)를 저장만 하고 비교하지 않아, 실제로는 **무한 재시도**였다 (문서의 "최대 5회" 와 달랐다).

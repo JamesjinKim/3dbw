@@ -39,3 +39,13 @@ CONFIG_WIFI_SCAN_AUTH_MODE_THRESHOLD=3
 
 # 고속 FIFO: SPI 8MHz (FIFO 7B×26.6kHz=1.5Mbps 처리, 1MHz로는 병목)
 CONFIG_IIS3DWB_SPI_FREQ_HZ=8000000
+
+# ---- 펌웨어 2.0.0~: 무선 업데이트 (OTA) · 자동 되돌림 ----
+# 실제 플래시 8 MB (진동4·b68 실측). 앱 칸 2개 (partitions.csv). 부트로더·파티션이 바뀌므로
+# 1.x 에서 올릴 때는 USB 로 한 번 굽는다 (그 뒤 2.x 는 무선).
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+# 새 펌웨어는 진동 칩 정상 + 게이트웨이 SUB 를 120초 안에 받아야 확정 — 못 하면 부트로더가 이전 칸으로
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
