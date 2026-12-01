@@ -12,6 +12,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 예전 브랜치 `wifi-stream-on-ip`(베트남 현장판)·`wifi-retry-halt`(폐기된 정책)는 이력 보존용이다.
 - 게이트웨이·센서 설정 코어는 `~/shinho/new-sht/sht-gw` 가 정본이다. 이 저장소의 `sensor-setup-py/`·
   `rpi-collector/` 는 베트남 현장 도구로 동결 — 새 기능은 sht-gw 에 넣는다.
+- **펌웨어 버전 = `version.txt` + 커밋** (`1.0.0+4520c49`, 커밋 안 한 변경이 있으면 `-dirty`). `CMakeLists.txt` 가
+  `PROJECT_VER` 로 넣어 HELLO `fw`·부팅 로그·manifest 에 같은 값이 나온다. 번호는 사람이 올린다 — 고친 것 x.y.Z,
+  기능 x.Y.0, **USB 로 다시 구워야 하는 변경(파티션·부트로더)은 X.0.0** (OTA 파티션 전환이 2.0.0 예정).
+  1.0.0 이전 펌웨어는 커밋 해시만 보고한다(c34785e 등) — sht-gw 는 이를 1.0.0 보다 오래된 것으로 본다.
+  출하 빌드를 만들면 `git tag fw-1.0.0` 처럼 번호 태그를 단다.
 - OTA 계획의 최신판은 `new-sht/design/OTA_펌웨어업데이트_기획.md` (진동·열화상 공통).
 
 ## 프로젝트 개요

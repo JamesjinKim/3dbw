@@ -92,6 +92,17 @@ print("  ✓ IDF_TARGET=esp32s3")
 print("  ✓ secure boot / flash encryption off")
 PY
 
+# ---- 펌웨어 버전 (CMakeLists.txt: version.txt + 커밋) ----
+python3 - "$BUILD_DIR/project_description.json" <<'PY'
+import json, re, sys
+ver = json.load(open(sys.argv[1])).get("project_version", "")
+if not re.fullmatch(r"\d+\.\d+\.\d+\+([0-9a-f]{7}|nogit)(-dirty)?", ver):
+    sys.exit("❌ 펌웨어 버전 형식이 아닙니다: %r (version.txt + 커밋이어야 합니다)" % ver)
+print("  ✓ 펌웨어 버전 %s" % ver)
+if ver.endswith("-dirty"):
+    print("  ⚠ 커밋하지 않은 변경이 들어간 빌드입니다 — 출하·sht-gw 묶음에는 쓰지 마세요 (import_firmware.sh 가 거부)")
+PY
+
 echo ""
 echo "▶ 산출물:"
 python3 - "$BUILD_DIR" <<'PY'
