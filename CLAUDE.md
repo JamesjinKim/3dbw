@@ -2,6 +2,18 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## 저장소 운영 (2026-12-01 정리)
+
+- **진동센서(SHT-WVBS) 펌웨어의 정본은 이 저장소 하나다** (`~/shinho/ESP32/IIS3DWB`, 원격 `3dbw`).
+  `~/shinho/vn_sensor/IIS3DWB` 는 베트남 대응 때 zip 에서 복원한 **보관용 사본**이라 푸시를 막아 두었다.
+- **본류는 `main`** (예전 `net-server-mode` 를 빨리감기로 합침). 고객별 브랜치를 새로 만들지 않는다.
+  고객·현장에 나간 펌웨어는 **태그**로 남긴다: `vn-2026-10-16(-fw)` 베트남 · `mirae-demo-fw` 미래산업 데모 ·
+  `sht-gw-2026-11-10-fw` sht-gw 번들(`new-sht/sht-gw/firmware/wvbs`).
+- 예전 브랜치 `wifi-stream-on-ip`(베트남 현장판)·`wifi-retry-halt`(폐기된 정책)는 이력 보존용이다.
+- 게이트웨이·센서 설정 코어는 `~/shinho/new-sht/sht-gw` 가 정본이다. 이 저장소의 `sensor-setup-py/`·
+  `rpi-collector/` 는 베트남 현장 도구로 동결 — 새 기능은 sht-gw 에 넣는다.
+- OTA 계획의 최신판은 `new-sht/design/OTA_펌웨어업데이트_기획.md` (진동·열화상 공통).
+
 ## 프로젝트 개요
 
 ESP32-S3 + IIS3DWB 초광대역 진동센서로 진동 데이터를 고속 수집해
@@ -87,6 +99,9 @@ ESP32-S3 + IIS3DWB 초광대역 진동센서로 진동 데이터를 고속 수�
     "IIS3DWB 센서 설정 툴" 은 쓰지 않는다). 화면 용어: **진동센서 목록**(보드 목록 그룹),
     **MAC 주소 확인**(MAC 읽기 버튼). 설정툴 화면에는 수집기 명령을 넣지 않는다.
 - **setup-rpi.sh**: 라즈베리파이 환경 일괄 구성 (ESP-IDF + 의존 패키지 + 권한)
+- **uninstall.sh**: setup-rpi.sh 되돌리기. 기본은 alias·udev 규칙·`~/esp/v5.4.3`·`~/.espressif`
+  (다른 ESP-IDF 가 남아 있으면 `~/.espressif` 는 둔다). dialout·apt 패키지는 옵션으로만
+  (`--dialout`·`--packages`·`--all`). python3·git·cmake·공용 라이브러리는 지우지 않는다
 
 ## 주요 명령어
 

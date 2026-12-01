@@ -78,6 +78,7 @@ python3 rpi-collector/helpdoc.py     # 브라우저로 열림 (인터넷 불필�
 
 ```bash
 ./setup-rpi.sh        # ESP-IDF v5.4.3 + 의존 패키지 + 포트 권한
+./uninstall.sh        # 위 설치를 되돌림 (--dry-run 으로 먼저 확인, --all 은 dialout·apt 패키지까지)
 ```
 
 현장 RPi 에는 아무것도 설치하지 않습니다. 배포 zip 을 풀어 `bash run.sh` 하면
