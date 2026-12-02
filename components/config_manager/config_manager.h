@@ -134,6 +134,18 @@ bool config_manager_led_enabled(void);
  */
 uint8_t config_manager_wifi_max_retry(uint8_t def);
 
+/** @brief SoftAP 비밀번호 (NVS "ap_pass", 8~63자). 없거나 길이가 맞지 않으면 false — 2.1.0~ */
+bool config_manager_get_ap_pass(char *out, size_t len);
+
+/** @brief SoftAP 비밀번호 저장 (게이트웨이가 명령에 실어 보낸 것) */
+esp_err_t config_manager_set_ap_pass(const char *pass);
+
+/** @brief 현장 설정 NVS "softap" (1 자동·기본 / 0 끔 — WIPS 현장) */
+bool config_manager_softap_allowed(void);
+
+/** @brief 출하 보정 문자열 (NVS "cal", 게이트웨이가 넣음). 없으면 false */
+bool config_manager_get_cal(char *out, size_t len);
+
 /**
  * @brief 저장된 모든 설정 삭제 (공장 초기화)
  *

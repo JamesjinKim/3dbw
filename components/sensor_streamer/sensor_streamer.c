@@ -11,6 +11,7 @@
 #include "sensor_streamer.h"
 
 #include <string.h>
+#include <math.h>
 #include <errno.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -530,6 +531,59 @@ static int tx_send(const uint8_t *packet, size_t len)
 /*
  * 링버퍼에서 샘플을 모아 패킷(헤더+샘플배열)으로 조립 후 전송(UDP 또는 USB).
  */
+/* 2.1.0~ 센서 웹 1초 요약값 (축별 RMS·피크, mg) — 전송 태스크가 패킷을 만들 때 함께 센다. 구독 전에도 센다 */
+static portMUX_TYPE s_sum_mux = portMUX_INITIALIZER_UNLOCKED;
+static struct {
+    uint64_t sq[3];          /* 정수 제곱합 — S3 는 double 연산 장치가 없어 샘플마다 double 을 쓰면 CPU 를 먹는다 */
+    int32_t peak[3];
+    uint32_t n;
+    int64_t t0_us;
+    sensor_streamer_summary_t last;
+} s_sum;
+
+static void summary_add(const uint8_t *payload, uint16_t count)
+{
+    for (uint16_t i = 0; i < count; i++) {
+        const int16_t *v = (const int16_t *)(payload + i * SAMPLE_BYTES);
+        for (int a = 0; a < 3; a++) {
+            int32_t x = v[a];
+            s_sum.sq[a] += (uint64_t)(x * x);
+            int32_t ax = x < 0 ? -x : x;
+            if (ax > s_sum.peak[a]) s_sum.peak[a] = ax;
+        }
+    }
+    s_sum.n += count;
+    int64_t now = esp_timer_get_time();
+    if (s_sum.t0_us == 0) s_sum.t0_us = now;
+    if (now - s_sum.t0_us >= 1000000 && s_sum.n > 0) {
+        float lsb = 0.061f * (float)(s.cfg.full_scale_g ? s.cfg.full_scale_g : 2) / 2.0f;   /* mg/LSB */
+        sensor_streamer_summary_t r = { .samples = s_sum.n, .age_ms = 0 };
+        for (int a = 0; a < 3; a++) {
+            r.rms_mg[a] = sqrtf((float)(s_sum.sq[a] / s_sum.n)) * lsb;
+            r.peak_mg[a] = (float)s_sum.peak[a] * lsb;
+            s_sum.sq[a] = 0;
+            s_sum.peak[a] = 0;
+        }
+        r.t_us = now;
+        taskENTER_CRITICAL(&s_sum_mux);
+        s_sum.last = r;
+        taskEXIT_CRITICAL(&s_sum_mux);
+        s_sum.n = 0;
+        s_sum.t0_us = now;
+    }
+}
+
+bool sensor_streamer_get_summary(sensor_streamer_summary_t *out)
+{
+    if (!out) return false;
+    taskENTER_CRITICAL(&s_sum_mux);
+    *out = s_sum.last;
+    taskEXIT_CRITICAL(&s_sum_mux);
+    if (out->samples == 0) return false;
+    out->age_ms = (uint32_t)((esp_timer_get_time() - out->t_us) / 1000);
+    return true;
+}
+
 static void tx_task(void *arg)
 {
     if (s.cfg.transport == STREAM_TRANSPORT_SERIAL) {
@@ -563,6 +617,7 @@ static void tx_task(void *arg)
         /* 패킷이 가득 찼으면 전송 */
         if (collected >= STREAM_SAMPLES_PER_PACKET) {
             s.stats.packets_built++;
+            summary_add(payload, collected);
             bool send_now, reset;
             taskENTER_CRITICAL(&s_dest_mux);
             send_now = s.has_dest;

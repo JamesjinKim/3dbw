@@ -70,6 +70,18 @@ typedef struct {
                               * 샘플을 잃고 있는 상태를 구분할 수 없다. */
 } sensor_streamer_stats_t;
 
+/** 1초 요약값 (센서 웹, 2.1.0~) */
+typedef struct {
+    float rms_mg[3];         /**< 축별 RMS (mg, 중력 포함 — 출하 보정 전 원시값) */
+    float peak_mg[3];        /**< 축별 |최대| (mg) */
+    uint32_t samples;        /**< 계산에 쓴 샘플 수 (0 이면 아직 없음) */
+    int64_t t_us;
+    uint32_t age_ms;         /**< 계산한 뒤 지난 시간 */
+} sensor_streamer_summary_t;
+
+/** @brief 마지막 1초 요약값. 아직 없으면 false */
+bool sensor_streamer_get_summary(sensor_streamer_summary_t *out);
+
 /**
  * @brief rate_step(0~4)에 대응하는 유효 샘플레이트(Hz) 반환
  */

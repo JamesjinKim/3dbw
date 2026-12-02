@@ -26,7 +26,10 @@
  *     → WDAQ1 OTA <세션> {"op":"start"|"status"|"abort", ...}
  *     ← WDAQ1 OTA-OK <세션> {..}  |  WDAQ1 OTA-ERR <세션> <code> {..}  |  WDAQ1 OTA-ST {상태}
  *     ← WDAQ1 OTA-ST {상태}       (진행이 바뀔 때마다 먼저 보냄 — 잃을 수 있어 수집기가 status 도 묻는다)
- *   HELLO 에 더한 항목 (2.0.0~): "slot", "pending", "rollback_from", "ota"
+ *   HELLO 에 더한 항목 (2.0.0~): "slot", "pending", "rollback_from", "ota" · (2.1.0~) "ap":{"on","clients","left_s"}
+ *   센서 웹 SoftAP (2.1.0~, 세션 주인만 — softap_web.h)
+ *     → WDAQ1 AP <세션> {"op":"on","minutes":10,"pass":"…"} | {"op":"off"} | {"op":"status"}
+ *     ← WDAQ1 AP-ST {상태}  |  WDAQ1 AP-ERR <세션> <code> {상태}   (-1 요청 오류 · -2 현장 설정 끔 · -7 비밀번호 없음)
  *
  * 데이터 패킷은 클라이언트 모드와 똑같은 v2 형식이다. 세션마다 seq 는 0 부터 시작한다.
  */
@@ -59,6 +62,9 @@ esp_err_t stream_link_start(const stream_link_config_t *cfg);
 
 /** 지금 구독 중인 수집기가 있는가 (서버 모드) */
 bool stream_link_has_subscriber(void);
+
+/** 구독 중인 수집기 "IP:포트" (없으면 빈 문자열) — 센서 웹 표시 */
+void stream_link_owner(char *buf, size_t len);
 
 /** 스트리머를 다시 시작한 뒤 구독 중이면 같은 수집기로 보내게 한다 (OTA 실패 뒤 측정 재개) */
 void stream_link_reapply_dest(void);

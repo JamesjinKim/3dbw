@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SHT-WVBS 센서</title>
+<style>
+  :root { --bg:#f4f6f8; --panel:#fff; --text:#1c2430; --muted:#5d6875; --line:#dde2e8; --ok:#1a7f37; --bad:#c62a33; --warn:#a96a10; --accent:#1f6fd1; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#12171d; --panel:#1a2028; --text:#e3e8ee; --muted:#a3adb9; --line:#2e3742; --ok:#4cc06a; --bad:#ff6b72; --warn:#e0a640; --accent:#6ea8ff; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.55 system-ui, "Noto Sans KR", sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:16px; }
+  h1 { font-size:20px; margin:4px 0 2px; }
+  .sub { color:var(--muted); font-size:13px; margin-bottom:12px; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin:10px 0; }
+  h2 { font-size:14px; margin:0 0 6px; color:var(--muted); font-weight:600; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:3px 14px; margin:0; font-size:14px; }
+  dt { color:var(--muted); white-space:nowrap; } dd { margin:0; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  table { width:100%; border-collapse:collapse; font-size:14px; font-variant-numeric:tabular-nums; }
+  th, td { text-align:right; padding:3px 6px; border-bottom:1px solid var(--line); } th:first-child, td:first-child { text-align:left; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  input { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text); width:12rem; }
+  button { font:inherit; padding:6px 12px; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button.sec { background:transparent; color:var(--accent); }
+  .small { font-size:12.5px; color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">SHT-WVBS 진동 센서</h1>
+  <div class="sub" id="sub">불러오는 중…</div>
+
+  <section><h2>공유기·게이트웨이</h2><dl id="net"></dl></section>
+  <section><h2>1초 요약 (원시값, mg)</h2><table><thead><tr><th>축</th><th>RMS</th><th>피크</th></tr></thead><tbody id="sum"></tbody></table>
+    <div class="small" id="sumnote"></div></section>
+  <section><h2>전송</h2><dl id="tx"></dl></section>
+  <section><h2>펌웨어·장치</h2><dl id="dev"></dl></section>
+  <section><h2>측정 설정 (읽기 전용 — 바꾸려면 게이트웨이 USB 설정)</h2><dl id="cfg"></dl></section>
+  <section>
+    <h2>동작 (센서 웹 비밀번호 필요)</h2>
+    <div class="row">
+      <input type="password" id="pw" placeholder="센서 웹 비밀번호" autocomplete="current-password">
+      <button onclick="act('identify')">LED 로 센서 찾기 (30초)</button>
+      <button class="sec" onclick="if(confirm('센서를 다시 시작할까요? 10초쯤 측정이 끊깁니다.'))act('reboot')">재시작</button>
+    </div>
+    <div class="small" id="actmsg">비밀번호는 SoftAP 비밀번호와 같습니다 (게이트웨이 대시보드 · 라벨).</div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "—").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const dl = (el, rows) => { $(el).innerHTML = rows.map(([k, v, cls]) => `<dt>${esc(k)}</dt><dd class="${cls || ""}">${esc(v)}</dd>`).join(""); };
+const dur = (s) => { s = Math.floor(s || 0); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return (d ? d + "일 " : "") + (h ? h + "시간 " : "") + m + "분"; };
+const WHY = { dashboard: "대시보드에서 켬", sta_fail: "공유기 접속 실패", no_gateway: "게이트웨이 구독 없음" };
+async function tick() {
+  try {
+    const s = await (await fetch("/api/status", { cache: "no-store" })).json();
+    $("title").textContent = (s.name || "SHT-WVBS 진동 센서") + " · " + s.mac;
+    const ap = s.softap || {};
+    $("sub").textContent = `펌웨어 ${s.firmware.version} · 가동 ${dur(s.uptime_s)} · SoftAP ${ap.on ? "켜짐 (" + (WHY[ap.why] || "자동") + ", 접속 " + ap.clients + ")" : "꺼짐"}`;
+    const w = s.wifi || {}, g = s.gateway || {};
+    dl("net", [["Wi-Fi", w.ssid], ["공유기 접속", w.connected ? "접속됨" : "끊김" + (w.last_reason ? " (reason " + w.last_reason + ")" : ""), w.connected ? "ok" : "bad"],
+      ["IP · 채널", (w.ip || "—") + " · ch " + (w.channel ?? "—")], ["신호 세기", w.rssi != null ? w.rssi + " dBm" : "—", w.rssi != null && w.rssi < -75 ? "warn" : ""],
+      ["게이트웨이", g.subscribed ? "구독 중 " + g.owner : (g.mode === "server" ? "구독 대기" : "클라이언트 모드"), g.subscribed ? "ok" : "warn"]]);
+    const m = s.summary;
+    $("sum").innerHTML = m ? ["x", "y", "z"].map((a) => `<tr><td>${a.toUpperCase()}</td><td>${m[a].rms_mg.toFixed(1)}</td><td>${m[a].peak_mg.toFixed(1)}</td></tr>`).join("")
+      : `<tr><td colspan="3" class="small">아직 없음 (측정 전·업데이트 중)</td></tr>`;
+    $("sumnote").textContent = m ? `중력(1 g ≈ 1000 mg)이 들어 있는 원시값 — ${m.age_ms} ms 전. 파형·스펙트럼은 게이트웨이 대시보드에서.` : "";
+    const t = s.stream || {};
+    dl("tx", [["보낸 패킷", t.packets_sent], ["만든 패킷", t.packets_built], ["버림 (링버퍼)", t.dropped, t.dropped ? "warn" : ""],
+      ["FIFO 넘침", t.fifo_overrun, t.fifo_overrun ? "warn" : ""], ["전송 오류", t.send_errors, t.send_errors ? "warn" : ""]]);
+    dl("dev", [["펌웨어", s.firmware.version], ["실행 칸", s.firmware.slot], ["업데이트", s.firmware.ota], ["리셋 이유", s.reset_reason], ["SoftAP", ap.ssid + " · " + (ap.mode === "off" ? "현장 설정으로 끔" : "자동")]]);
+  } catch (e) { $("sub").textContent = "센서에 연결할 수 없습니다"; }
+}
+async function loadCfg() {
+  try {
+    const c = await (await fetch("/api/config")).json();
+    dl("cfg", [["측정 속도", c.rate_hz ? (c.rate_hz / 1000).toFixed(1) + " kHz" : "—"], ["측정 범위", "±" + c.full_scale_g + " g"],
+      ["연결 방식", c.net_mode === "server" ? "서버 모드 (게이트웨이가 구독)" : "클라이언트 모드"], ["포트", c.port], ["LED", c.led_on ? "켬" : "끔"]]);
+  } catch (e) {}
+}
+async function act(what) {
+  const pw = $("pw").value;
+  if (!pw) { $("actmsg").textContent = "비밀번호를 넣어 주세요"; return; }
+  const r = await fetch("/api/" + what, { method: "POST", headers: { Authorization: "Basic " + btoa("admin:" + pw) } });
+  $("actmsg").textContent = r.ok ? (what === "identify" ? "LED 가 30초 동안 흰색으로 깜빡입니다" : "다시 시작합니다")
+    : r.status === 429 ? "5번 틀려 5분 동안 잠겼습니다" : "비밀번호가 맞지 않습니다";
+}
+tick(); loadCfg(); setInterval(tick, 1000);
+</script>
+</body>
+</html>

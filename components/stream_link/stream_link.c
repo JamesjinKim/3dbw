@@ -21,6 +21,7 @@
 #include "sensor_streamer.h"
 #include "wifi_manager.h"
 #include "ota_update.h"
+#include "softap_web.h"
 
 static const char *TAG = "LINK";
 
@@ -93,18 +94,20 @@ static void send_hello(const struct sockaddr_in *to)
     if (!L.cfg.server_mode) {
         snprintf(dest, sizeof(dest), "\"%s:%u\"", L.dest_ip, L.cfg.port);
     }
+    char ap[80];
+    softap_web_status_json(ap, sizeof(ap), true);
     char buf[TX_BUF];
     snprintf(buf, sizeof(buf),
              MSG_PREFIX "HELLO {\"proto\":1,\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
              "\"name\":\"%s\",\"ip\":\"%s\",\"mode\":\"%s\",\"port\":%u,\"dest\":%s,"
              "\"fw\":\"%s\",\"rate_step\":%u,\"fs\":%u,\"busy\":%s,\"rssi\":%d,"
-             "\"slot\":\"%s\",\"pending\":%s,\"rollback_from\":%s%s%s,\"ota\":\"%s\"}",
+             "\"slot\":\"%s\",\"pending\":%s,\"rollback_from\":%s%s%s,\"ota\":\"%s\",\"ap\":%s}",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
              L.name, ip, L.cfg.server_mode ? "server" : "client", L.cfg.port, dest,
              esp_app_get_description()->version, L.cfg.rate_step, L.cfg.full_scale_g, busy, L.rssi,
              ota_update_slot(), ota_update_pending() ? "true" : "false",
              ota_update_rollback_from()[0] ? "\"" : "", ota_update_rollback_from()[0] ? ota_update_rollback_from() : "null",
-             ota_update_rollback_from()[0] ? "\"" : "", ota_update_state_name());
+             ota_update_rollback_from()[0] ? "\"" : "", ota_update_state_name(), ap);
     reply(L.disc_sock, to, buf);
 }
 
@@ -199,6 +202,23 @@ static void handle_ctl(const char *msg, const struct sockaddr_in *from)
                 snprintf(out, sizeof(out), MSG_PREFIX "OTA-OK %04x %s", sess, ota_resp);
             } else {
                 snprintf(out, sizeof(out), MSG_PREFIX "OTA-ERR %04x %d %s", sess, code, ota_resp);
+            }
+        }
+        reply(L.ctl_sock, from, out);
+    } else if (sscanf(msg, "AP %x", &sess) == 1) {
+        /* 센서 웹 SoftAP (2.1.0~): 대시보드 [켜기]·[끄기] — 구독 중인 수집기(세션 주인)의 명령만 */
+        static char ap_resp[256], out[TX_BUF];
+        const char *js = strchr(msg, '{');
+        if (!(L.subscribed && sess == L.session && L.owner.sin_addr.s_addr == from->sin_addr.s_addr
+              && L.owner.sin_port == from->sin_port) || !js) {
+            snprintf(out, sizeof(out), MSG_PREFIX "AP-ERR %04x -1 {\"ok\":false,\"error\":\"not the subscriber\"}", sess);
+        } else {
+            L.last_seen_us = esp_timer_get_time();
+            int code = softap_web_handle_cmd(js, strlen(js), ap_resp, sizeof(ap_resp));
+            if (code == 0) {
+                snprintf(out, sizeof(out), MSG_PREFIX "AP-ST %s", ap_resp);
+            } else {
+                snprintf(out, sizeof(out), MSG_PREFIX "AP-ERR %04x %d %s", sess, code, ap_resp);
             }
         }
         reply(L.ctl_sock, from, out);
@@ -304,6 +324,17 @@ esp_err_t stream_link_start(const stream_link_config_t *cfg)
 bool stream_link_has_subscriber(void)
 {
     return L.subscribed;
+}
+
+void stream_link_owner(char *buf, size_t len)
+{
+    if (!buf || len == 0) return;
+    buf[0] = '\0';
+    if (L.subscribed) {
+        char o[16];
+        ip_of(&L.owner, o, sizeof(o));
+        snprintf(buf, len, "%s:%u", o, ntohs(L.owner.sin_port));
+    }
 }
 
 void stream_link_reapply_dest(void)

@@ -54,6 +54,11 @@ static struct {
     bool auto_connect;     /* false면 자동 연결/재시도 안 함 (미설정 대기 모드) */
     esp_netif_t *netif;
     char ip_address[16];
+    /* 2.1.0~ SoftAP (센서 웹) — APSTA. 공유기 접속은 그대로 계속한다 */
+    esp_netif_t *ap_netif;
+    bool ap_on;
+    uint8_t ap_clients;
+    int last_reason;       /* 마지막 끊김 원인 (센서 웹 표시) */
 } s_wifi_mgr = {
     .status = WIFI_STATUS_DISCONNECTED,
     .retry_count = 0,
@@ -108,6 +113,13 @@ static void wifi_note_failure(int reason)
     } else {
         s_wifi_mgr.status = WIFI_STATUS_CONNECTING;
         delay_sec = retry_delay_for_reason(reason);
+    }
+    /* SoftAP 에 접속자가 있으면 재시도를 늦춘다 — 공유기를 찾는 채널 검색이 SoftAP 채널을 흔들어 접속자가 끊긴다 */
+    if (s_wifi_mgr.ap_on && s_wifi_mgr.ap_clients > 0 && delay_sec < 60) {
+        delay_sec = 60;
+    }
+    if (reason > 0) {
+        s_wifi_mgr.last_reason = reason;
     }
     portEXIT_CRITICAL(&s_state_lock);
 
@@ -208,6 +220,20 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                         ESP_LOGI(TAG, "  RSSI: %d dBm", ap_info.rssi);
                     }
                 }
+                break;
+
+            case WIFI_EVENT_AP_STACONNECTED:
+                portENTER_CRITICAL(&s_state_lock);
+                s_wifi_mgr.ap_clients++;
+                portEXIT_CRITICAL(&s_state_lock);
+                ESP_LOGW(TAG, "SoftAP 접속 (접속자 %u)", s_wifi_mgr.ap_clients);
+                break;
+
+            case WIFI_EVENT_AP_STADISCONNECTED:
+                portENTER_CRITICAL(&s_state_lock);
+                if (s_wifi_mgr.ap_clients > 0) s_wifi_mgr.ap_clients--;
+                portEXIT_CRITICAL(&s_state_lock);
+                ESP_LOGW(TAG, "SoftAP 접속 끊김 (접속자 %u)", s_wifi_mgr.ap_clients);
                 break;
 
             default:
@@ -626,3 +652,57 @@ esp_err_t wifi_manager_get_rssi(int8_t *out_rssi)
     }
     return ret;
 }
+
+/* ---------------------------------------------------------------- SoftAP (2.1.0~, 센서 웹) */
+
+esp_err_t wifi_manager_ap_start(const char *ssid, const char *password)
+{
+    if (!ssid || !password || strlen(password) < 8 || strlen(password) > 63) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_wifi_mgr.ap_netif) {
+        s_wifi_mgr.ap_netif = esp_netif_create_default_wifi_ap();      /* 192.168.4.1, DHCP 서버 */
+        if (!s_wifi_mgr.ap_netif) {
+            return ESP_FAIL;
+        }
+    }
+    wifi_config_t ap = { 0 };
+    strlcpy((char *)ap.ap.ssid, ssid, sizeof(ap.ap.ssid));
+    ap.ap.ssid_len = strlen(ssid);
+    strlcpy((char *)ap.ap.password, password, sizeof(ap.ap.password));
+    ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    ap.ap.max_connection = 2;
+    ap.ap.pmf_cfg.required = false;
+    wifi_ap_record_t cur;
+    ap.ap.channel = (esp_wifi_sta_get_ap_info(&cur) == ESP_OK) ? cur.primary : 1;   /* 공유기와 같은 채널 */
+    esp_err_t e = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (e == ESP_OK) {
+        e = esp_wifi_set_config(WIFI_IF_AP, &ap);
+    }
+    if (e == ESP_OK) {
+        portENTER_CRITICAL(&s_state_lock);
+        s_wifi_mgr.ap_on = true;
+        s_wifi_mgr.ap_clients = 0;
+        portEXIT_CRITICAL(&s_state_lock);
+        ESP_LOGW(TAG, "SoftAP 켬: %s (채널 %u, 192.168.4.1)", ssid, ap.ap.channel);
+    }
+    return e;
+}
+
+esp_err_t wifi_manager_ap_stop(void)
+{
+    if (!s_wifi_mgr.ap_on) {
+        return ESP_OK;
+    }
+    esp_err_t e = esp_wifi_set_mode(WIFI_MODE_STA);
+    portENTER_CRITICAL(&s_state_lock);
+    s_wifi_mgr.ap_on = false;
+    s_wifi_mgr.ap_clients = 0;
+    portEXIT_CRITICAL(&s_state_lock);
+    ESP_LOGW(TAG, "SoftAP 끔");
+    return e;
+}
+
+bool wifi_manager_ap_on(void) { return s_wifi_mgr.ap_on; }
+uint8_t wifi_manager_ap_clients(void) { return s_wifi_mgr.ap_on ? s_wifi_mgr.ap_clients : 0; }
+int wifi_manager_last_reason(void) { return s_wifi_mgr.last_reason; }

@@ -24,6 +24,7 @@
 #include "sensor_streamer.h"
 #include "stream_link.h"
 #include "ota_update.h"
+#include "softap_web.h"
 #include "iis3dwb.h"
 #include "sdkconfig.h"
 
@@ -56,7 +57,14 @@ static bool iis3dwb_initialized = false;
 // "데이터 정지"로 보였는데, 이제 조립(packets_built)과 전송(packets_sent)을 따로 봐서 네트워크 이상으로 표시한다.
 // ============================================================================
 typedef enum { LED_STATE_BOOT = 0, LED_STATE_OK, LED_STATE_SENSOR_FAULT, LED_STATE_IDLE, LED_STATE_NET_FAULT,
-               LED_STATE_CONNECTING, LED_STATE_OTA } led_state_t;
+               LED_STATE_CONNECTING, LED_STATE_OTA, LED_STATE_IDENTIFY } led_state_t;
+// 2.1.0~: 센서 찾기(센서 웹·대시보드) → 흰색 깜빡임 30초 · SoftAP 켜짐 → 지금 상태에 1초마다 짧은 하늘색 한 번
+static volatile TickType_t s_identify_until = 0;
+static void led_identify(uint32_t seconds)
+{
+    s_identify_until = xTaskGetTickCount() + pdMS_TO_TICKS(seconds * 1000);
+    ESP_LOGW("MAIN", "LED 로 센서 찾기 %lu초 (흰색 깜빡임)", (unsigned long)seconds);
+}
 // 2.0.0~: 펌웨어 업데이트 중 → 보라 빠른 깜빡임 (가장 높은 우선순위, 측정이 멈춘 이유를 보여 준다)
 
 #define LED_BRIGHT        120   // WS2812 밝기 (0~255)
@@ -206,7 +214,9 @@ static void led_status_task(void *pv)
         // ---- 0.5초마다 판정 ----
         if (t_ms % 500 == 0) {
             led_state_t st = LED_STATE_BOOT;
-            if (ota_update_active()) {
+            if (s_identify_until && (int32_t)(s_identify_until - xTaskGetTickCount()) > 0) {
+                st = LED_STATE_IDENTIFY;
+            } else if (ota_update_active()) {
                 st = LED_STATE_OTA;
                 if (prev != LED_STATE_OTA) {
                     ESP_LOGW(TAG, "LED 상태: 펌웨어 업데이트 중(보라 빠른 깜빡임) — 측정 정지");
@@ -300,9 +310,15 @@ static void led_status_task(void *pv)
         case LED_STATE_OTA:
             if ((t_ms / LED_FAULT_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(160, 0, 255);
             break;
+        case LED_STATE_IDENTIFY:
+            if ((t_ms / LED_FAULT_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(255, 255, 255);
+            break;
         default:
             if ((t_ms / LED_WAIT_BLINK_MS) & 1) led_rgb(0, 0, 0); else led_rgb(0, 0, 255);
             break;
+        }
+        if (s_led_state != LED_STATE_IDENTIFY && (t_ms % 1000) < 60 && softap_web_active()) {
+            led_rgb(0, 180, 255);                 // SoftAP 켜짐 표시 (덧붙임)
         }
         vTaskDelay(pdMS_TO_TICKS(LED_TICK_MS));
         t_ms += LED_TICK_MS;
@@ -796,6 +812,13 @@ void app_main(void)
         ESP_LOGI(TAG, "Step 1: (USB 직결 모드 — WiFi 초기화 생략)");
     }
 
+    // ===== 센서 웹 SoftAP (2.1.0~) — 대시보드 [켜기]·공유기 실패 5분·게이트웨이 구독 없음 10분 =====
+    if (wifi_running) {
+        const softap_web_cfg_t ap_cfg = { .server_mode = server_mode, .subscribed = stream_link_has_subscriber,
+                                          .owner = stream_link_owner, .identify = led_identify };
+        softap_web_start(&ap_cfg);
+    }
+
     vTaskDelay(pdMS_TO_TICKS(1000));
 
     // ===== IIS3DWB Sensor Initialization =====
@@ -907,7 +930,8 @@ void app_main(void)
                              s_stream_pending ? ", 연결되면 측정·전송 시작" : "");
                 }
 #if CONFIG_WIFI_RESTART_IF_DOWN_SEC > 0
-                if (wifi_down_sec >= CONFIG_WIFI_RESTART_IF_DOWN_SEC && !ota_update_active()) {
+                // 업데이트 중·센서 웹(SoftAP)이 켜져 있으면 미룬다 — SoftAP 는 공유기 실패 5분에 켜지므로 재부팅이 먼저 오면 안 된다
+                if (wifi_down_sec >= CONFIG_WIFI_RESTART_IF_DOWN_SEC && !ota_update_active() && !softap_web_active()) {
                     ESP_LOGE(TAG_WIFI, "WiFi %lu초 동안 연결 안 됨 — 재부팅해 처음부터 다시 시도",
                              wifi_down_sec);
                     vTaskDelay(pdMS_TO_TICKS(200));     // 로그가 나갈 시간

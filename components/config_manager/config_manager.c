@@ -28,6 +28,10 @@ static const char *TAG = "CONFIG_MGR";
 /* 연결 방식 0=클라이언트 1=서버 — 없으면 클라이언트 (기존 장치 그대로) */
 #define NVS_KEY_NET_MODE "net_mode"
 #define NVS_KEY_DEV_NAME "dev_name"
+/* 2.1.0~ SoftAP 센서 웹: 센서별 비밀번호(게이트웨이가 만들어 넣음) · 현장 설정(1 자동, 0 끔) · 출하 보정(게이트웨이가 넣은 문자열) */
+#define NVS_KEY_AP_PASS  "ap_pass"
+#define NVS_KEY_SOFTAP   "softap"
+#define NVS_KEY_CAL      "cal"
 
 esp_err_t config_manager_init(void)
 {
@@ -296,6 +300,66 @@ uint8_t config_manager_wifi_max_retry(uint8_t def)
     }
     if (v >= 1 && v <= 10) return v;
     return (def >= 1 && def <= 10) ? def : 10;
+}
+
+static bool get_str(const char *key, char *out, size_t len)
+{
+    nvs_handle_t h;
+    if (!out || len == 0 || nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    size_t l = len;
+    esp_err_t e = nvs_get_str(h, key, out, &l);
+    nvs_close(h);
+    if (e != ESP_OK) {
+        out[0] = '\0';
+        return false;
+    }
+    return out[0] != '\0';
+}
+
+bool config_manager_get_ap_pass(char *out, size_t len)
+{
+    if (!get_str(NVS_KEY_AP_PASS, out, len)) {
+        return false;
+    }
+    size_t n = strlen(out);
+    return n >= 8 && n <= 63;                     /* WPA2 비밀번호 길이 */
+}
+
+esp_err_t config_manager_set_ap_pass(const char *pass)
+{
+    size_t n = pass ? strlen(pass) : 0;
+    if (n < 8 || n > 63) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    esp_err_t e = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (e != ESP_OK) {
+        return e;
+    }
+    e = nvs_set_str(h, NVS_KEY_AP_PASS, pass);
+    if (e == ESP_OK) {
+        e = nvs_commit(h);
+    }
+    nvs_close(h);
+    return e;
+}
+
+bool config_manager_softap_allowed(void)
+{
+    uint8_t v = 1;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, NVS_KEY_SOFTAP, &v) != ESP_OK) v = 1;
+        nvs_close(h);
+    }
+    return v != 0;
+}
+
+bool config_manager_get_cal(char *out, size_t len)
+{
+    return get_str(NVS_KEY_CAL, out, len);
 }
 
 esp_err_t config_manager_factory_reset(void)

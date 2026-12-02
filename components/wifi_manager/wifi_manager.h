@@ -167,6 +167,16 @@ esp_err_t wifi_manager_connect(const char *ssid, const char *password);
  */
 esp_err_t wifi_manager_get_rssi(int8_t *out_rssi);
 
+/* ---- SoftAP (2.1.0~, 센서 웹) — 공유기 접속(STA)과 함께 돈다 (APSTA, 같은 채널) ---- */
+/** @brief SoftAP 켜기 (WPA2, 접속자 최대 2, 192.168.4.1). 접속자가 있으면 공유기 재시도를 60초로 늦춘다 */
+esp_err_t wifi_manager_ap_start(const char *ssid, const char *password);
+/** @brief SoftAP 끄기 (공유기 접속만 남김) */
+esp_err_t wifi_manager_ap_stop(void);
+bool    wifi_manager_ap_on(void);
+uint8_t wifi_manager_ap_clients(void);
+/** @brief 마지막 공유기 끊김 원인 (WIFI_REASON_*, 0 = 없음) */
+int     wifi_manager_last_reason(void);
+
 #ifdef __cplusplus
 }
 #endif
