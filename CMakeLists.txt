@@ -27,9 +27,13 @@ if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/.git")
     if(FW_GIT_STATUS)
         set(FW_GIT_DIRTY "-dirty")
     endif()
-    # 커밋·스테이징·버전 번호가 바뀌면 다시 구성해 버전 문자열이 낡지 않게 한다
+    # 커밋·스테이징·버전 번호가 바뀌면 다시 구성해 버전 문자열이 낡지 않게 한다.
+    # .git/logs/HEAD 는 커밋·amend·체크아웃마다 바뀐다 (HEAD·index 만 보면 amend 뒤에 옛 커밋이 남았다 — 2026-12-02)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                  "${CMAKE_CURRENT_LIST_DIR}/.git/HEAD" "${CMAKE_CURRENT_LIST_DIR}/.git/index")
+    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/.git/logs/HEAD")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/.git/logs/HEAD")
+    endif()
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/version.txt")
 set(PROJECT_VER "${FW_BASE_VER}+${FW_GIT_REV}${FW_GIT_DIRTY}")
